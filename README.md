@@ -60,6 +60,7 @@ PRs welcome on any of these, especially SEP.
 | ------------- | ------- | ------------------------ |
 | iPadOS 26.7.1 | `23H30` | experimental             |
 | iPadOS 26.7.2 | `23H128` | experimental            |
+| iPadOS 26.7.3 | `23H131` | experimental            |
 
 The iPad 8 is an A12, not an A13. CFW restore and the SSH ramdisk work on one, and a normal boot was reported from the iPad 8 development branch; the merged build has not been booted yet. Every `fw` command needs `--experimental` for it. See [the iPad 8 guide (RU)](docs/IPAD8_GUIDE_RU.md) and [the port notes](docs/runs/IPAD8_J171AAP_23H30.md).
 
@@ -173,7 +174,7 @@ The second `--check` is just so you can see it went through.
 
 ### 8. iPad 8 only: fixes, after every boot
 
-On iPad 8 (`iPad11,6` / `23H30` or `23H128`), each time the device has booted and the UI
+On iPad 8 (`iPad11,6` / `23H30`, `23H128` or `23H131`), each time the device has booted and the UI
 is up:
 
 ```sh

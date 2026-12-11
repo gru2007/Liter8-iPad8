@@ -20,10 +20,11 @@ karing-vpn, marketplace-eligibility, trolldecrypt-launch, marketplacefix/repair.
 2. Create the default switches once on a device provisioned before they existed.
 3. `lhookctl enable` for this boot. Injection is bound to the boot session and
    is never enabled automatically during boot; see launchdhook/SESSION_GUARD.md.
-4. Per-boot and self-healing steps, each behind its switch: Karing app-group
-   grant, Marketplace eligibility answers, device preferences, app adapters.
+4. Per-boot and self-healing steps, each behind its switch: Karing/Clash Mi
+   app-group grants, Marketplace eligibility answers, device preferences, app adapters.
 5. Restart only the daemons whose tweaks must load after the enable (icons,
-   FileProvider, the install jobs, runningboardd while `rootapps` is on), once
+   FileProvider, the install jobs, nehelper with VPN/passcode fixes,
+   runningboardd while `rootapps` is on), once
    per boot unless a tweak file changed, then respring.
 
 Nothing here touches the System volume, the kernel or launchd's boot state.
@@ -57,6 +58,7 @@ RPATH = ("export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:
 STATE_DIR = "/var/jb/etc/liter8"
 MARKERS_INITIALIZED = STATE_DIR + "/markers-initialized"
 ACTIVATED = STATE_DIR + "/activated"
+VPN_AUTH_ACTIVATED = STATE_DIR + "/vpn-auth-activated"
 LIBEXEC = "/var/jb/usr/libexec/liter8"
 LAUNCHCTL = "/var/jb/usr/bin/launchctl"
 LHOOKCTL = "/var/jb/usr/bin/lhookctl"
@@ -69,7 +71,7 @@ BACKUPS = "/var/jb/var/backups"
 # 23H128 (26.7.2) is the point update of 23H30; its helpers resolve the same
 # symbols and selectors, but the fixes have not been run on it yet.
 IPAD8_MACHINE = "iPad11,6"
-IPAD8_BUILDS = ("23H30", "23H128")
+IPAD8_BUILDS = ("23H30", "23H128", "23H131")
 
 ICON_RESULT = "/private/var/tmp/sbext.iconservicesagent.result"
 INSTALL_JOBS = ("com.apple.installcoordinationd", "com.apple.mobile.installd",
@@ -88,6 +90,7 @@ MANAGED_SHARINGD = "/var/Managed Preferences/mobile/com.apple.sharingd.plist"
 SHARINGD = "/var/mobile/Library/Preferences/com.apple.sharingd.plist"
 
 KARING_GROUP = "group.com.nebula.karing"
+CLASHMI_GROUP = "group.com.nebula.clashmi"
 APPGROUPS = "/var/mobile/Containers/Shared/AppGroup"
 
 NEWTERM_HELPER = "/var/jb/Applications/NewTerm.app/NewTermLoginHelper"
@@ -310,7 +313,7 @@ def sileo_target_entitlements(original: dict) -> dict:
     return target
 
 
-def karing_groups(raw_tar: bytes) -> list[str]:
+def vpn_groups(raw_tar: bytes, identifier: str) -> list[str]:
     groups = []
     try:
         with tarfile.open(fileobj=io.BytesIO(raw_tar)) as archive:
@@ -321,12 +324,23 @@ def karing_groups(raw_tar: bytes) -> list[str]:
                     metadata = plistlib.load(archive.extractfile(member))
                 except Exception:
                     continue
-                if metadata.get("MCMMetadataIdentifier") == KARING_GROUP:
-                    groups.append("/private/" + str(pathlib.PurePosixPath(
-                        member.name.lstrip("./")).parent))
+                if not isinstance(metadata, dict) or metadata.get("MCMMetadataIdentifier") != identifier:
+                    continue
+                # Only direct AppGroup metadata; never let archive paths choose
+                # another directory or traverse outside the container root.
+                match = re.fullmatch(
+                    r"(?:private/)?var/mobile/Containers/Shared/AppGroup/"
+                    r"([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})/"
+                    r"\.com\.apple\.mobile_container_manager\.metadata\.plist", member.name)
+                if match:
+                    groups.append("/private/var/mobile/Containers/Shared/AppGroup/" + match[1])
     except tarfile.TarError:
         pass
     return groups
+
+
+def karing_groups(raw_tar: bytes) -> list[str]:
+    return vpn_groups(raw_tar, KARING_GROUP)
 
 
 # ------------------------------------------------------------------ activate
@@ -362,7 +376,7 @@ class Activation:
             # of its tweaks (l8excport, l8icons) check only the process, so
             # syncing it would change unmeasured behaviour there. Stop before
             # the first write rather than skip the helpers and install the rest.
-            raise TweakError(f"the tweaks.list fixes are validated on iPad11,6 / 23H30 or 23H128 only, "
+            raise TweakError(f"the tweaks.list fixes are restricted to iPad11,6 / 23H30, 23H128 or 23H131 only, "
                              f"not {self.machine} {self.build_id}")
 
     def payload(self) -> list[PayloadFile]:
@@ -412,13 +426,16 @@ class Activation:
             self.report.line("ElleKit", "MISSING: install ElleKit from Sileo, then rerun", True)
             return False
         self.report.line("ElleKit", "present")
-        if self.device.out(f"{LHOOKCTL} status") == "enabled for this boot":
-            self.report.line("lhook", "enabled for this boot")
-        elif self.check:
-            self.report.line("lhook", "PENDING: not enabled for this boot", True)
+        enabled = self.device.out(f"{LHOOKCTL} status") == "enabled for this boot"
+        if self.check:
+            self.report.line("lhook", "enabled for this boot" if enabled else
+                             "PENDING: not enabled for this boot", not enabled)
         else:
+            # Root status can verify the UUID while a clock correction has
+            # invalidated the boot-time proof used by sandboxed apps. Explicit
+            # activation must republish both, even if root reports enabled.
             print(self.device.out(f"{LHOOKCTL} enable"))
-            self.report.line("lhook", "enabled for this boot")
+            self.report.line("lhook", "enabled; sandbox boot proof refreshed")
         if not self.device.ok(f"{LAUNCHCTL} version >/dev/null 2>&1"):
             # The bootstrap's Procursus package can bring back a launchctl that
             # dies before main; device/launchctl is the reviewed iOS 26+ build.
@@ -434,19 +451,45 @@ class Activation:
             return
         raw = self.device.run(f"tar -cf - {APPGROUPS}/*/.com.apple.mobile_container_manager"
                               ".metadata.plist 2>/dev/null; exit 0", check=False)[1]
-        groups = karing_groups(raw)
-        if not groups:
-            self.report.line("Karing grant", "skipped: Karing is not installed")
-        elif len(groups) > 1:
-            self.report.line("Karing grant", f"FAILED: {len(groups)} Karing app groups", True)
-        elif self.check:
-            present = self.device.ok("test -s /var/jb/etc/liter8-vpn/karing.token")
-            self.report.line("Karing grant", "token present" if present else "PENDING")
-        else:
-            self.device.run("mkdir -p /var/jb/etc/liter8-vpn && chown 0:501 /var/jb/etc/liter8-vpn"
-                            " && chmod 750 /var/jb/etc/liter8-vpn")
-            self.device.run(f"{LIBEXEC}/l8vpn-issue {shlex.quote(groups[0])}")
-            self.report.line("Karing grant", "issued for this boot; reconnect the VPN")
+        for name, key, identifier in (("Karing", "karing", KARING_GROUP),
+                                      ("Clash Mi", "clashmi", CLASHMI_GROUP)):
+            groups = vpn_groups(raw, identifier)
+            label = name + " grant"
+            if not groups:
+                self.report.line(label, f"skipped: {name} is not installed")
+            elif len(groups) > 1:
+                self.report.line(label, f"FAILED: {len(groups)} {name} app groups", True)
+            elif self.check:
+                present = self.device.ok(f"test -s /var/jb/etc/liter8-vpn/{key}.token")
+                self.report.line(label, "token present" if present else "PENDING", not present)
+            else:
+                self.device.run("mkdir -p /var/jb/etc/liter8-vpn && chown 0:501 /var/jb/etc/liter8-vpn"
+                                " && chmod 750 /var/jb/etc/liter8-vpn")
+                # Keep the established Karing helper invocation compatible.
+                client = "" if key == "karing" else " " + key
+                self.device.run(f"{LIBEXEC}/l8vpn-issue {shlex.quote(groups[0])}{client}")
+                self.report.line(label, "issued for this boot; reconnect the VPN")
+
+    def vpn_authorization(self) -> None:
+        """nehelper starts before injection; load the existing LA error shim.
+
+        Keep a separate stamp so upgrading an already-activated boot repairs
+        VPN authorization without repeating unrelated daemon restarts.
+        """
+        if not self.ipad8 or not self.on("vpn") or not self.on("localauth"):
+            return
+        stamp = self.device.out(f"cat {VPN_AUTH_ACTIVATED} 2>/dev/null", check=False)
+        if stamp == self.boot and not self.changed_files:
+            return
+        if self.check:
+            self.report.line("VPN authorization", "PENDING: nehelper restart for this boot", True)
+            return
+        if not self.kickstart("system/com.apple.nehelper"):
+            self.report.line("VPN authorization", "FAILED: nehelper restart; retry activation", True)
+            return
+        self.device.run(f"mkdir -p {STATE_DIR} && printf '%s' {shlex.quote(self.boot)}"
+                        f" > {VPN_AUTH_ACTIVATED}")
+        self.report.line("VPN authorization", "nehelper restarted with passcode tweak")
 
     def marketplace(self) -> None:
         if not self.on("marketplace"):
@@ -719,6 +762,7 @@ class Activation:
             self.deviceprefs()
             self.apps()
         if injected:
+            self.vpn_authorization()
             self.restart()
         if self.check:
             print("\n    tweaks are " + ("NOT fully active; run liter8 fw tweaks"

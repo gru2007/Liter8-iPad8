@@ -1,13 +1,18 @@
 #!/bin/sh
-# Update only the hook and its session controller on an already mounted SSHRD.
+# Update the hook, session controller and existing auto-enable helper in SSHRD.
 set -eu
 cd "$(dirname "$0")"
 SSH=../../tools/sshdev
 sh build.sh
+sh ../boothelper/build.sh
 "$SSH" 'test -f /mnt1/sbin/launchd && test -d /mnt1/usr/lib && test -d /mnt2/jb/usr/bin' || {
     echo 'Mount System at /mnt1 and Data at /mnt2 in SSHRD first.' >&2
     exit 1
 }
+# Updating an existing auto-enable helper keeps its publisher in sync with the
+# controller. Do not install or enable that optional per-boot job here.
+UPDATE_BOOT=0
+if "$SSH" 'test -f /mnt1/usr/local/bin/l8boot'; then UPDATE_BOOT=1; fi
 CHECK_DIR=$(mktemp -d)
 trap 'rm -rf "$CHECK_DIR"' EXIT HUP INT TERM
 
@@ -69,15 +74,36 @@ if [ -f /mnt2/jb/usr/bin/lhookctl ] && [ ! -e /mnt2/jb/usr/bin/lhookctl.before-s
 fi'
 "$SSH" 'cat > /mnt1/usr/lib/lhook.session-new' < lhook.dylib
 "$SSH" 'cat > /mnt2/jb/usr/bin/lhookctl.session-new' < lhookctl
+if [ "$UPDATE_BOOT" = 1 ]; then
+    "$SSH" '
+if [ ! -e /mnt1/usr/local/bin/l8boot.before-session-guard ]; then
+    cp /mnt1/usr/local/bin/l8boot /mnt1/usr/local/bin/l8boot.before-session-guard || exit 1
+fi'
+    "$SSH" 'cat > /mnt1/usr/local/bin/l8boot.session-new' < ../boothelper/l8boot
+    "$SSH" 'cat /mnt1/usr/local/bin/l8boot.session-new' > "$CHECK_DIR/l8boot"
+    cmp ../boothelper/l8boot "$CHECK_DIR/l8boot"
+fi
 "$SSH" 'cat /mnt1/usr/lib/lhook.session-new' > "$CHECK_DIR/lhook"
 "$SSH" 'cat /mnt2/jb/usr/bin/lhookctl.session-new' > "$CHECK_DIR/lhookctl"
 cmp lhook.dylib "$CHECK_DIR/lhook"
 cmp lhookctl "$CHECK_DIR/lhookctl"
+if [ "$UPDATE_BOOT" = 1 ]; then
+    "$SSH" 'chmod 0755 /mnt1/usr/local/bin/l8boot.session-new &&
+mv -f /mnt1/usr/local/bin/l8boot.session-new /mnt1/usr/local/bin/l8boot'
+fi
 "$SSH" '
 chmod 0755 /mnt1/usr/lib/lhook.session-new /mnt2/jb/usr/bin/lhookctl.session-new &&
 mv -f /mnt2/jb/usr/bin/lhookctl.session-new /mnt2/jb/usr/bin/lhookctl &&
 mv -f /mnt1/usr/lib/lhook.session-new /mnt1/usr/lib/lhook &&
 sync'
+"$SSH" 'cat /mnt1/usr/lib/lhook' > "$CHECK_DIR/lhook.installed"
+"$SSH" 'cat /mnt2/jb/usr/bin/lhookctl' > "$CHECK_DIR/lhookctl.installed"
+cmp lhook.dylib "$CHECK_DIR/lhook.installed"
+cmp lhookctl "$CHECK_DIR/lhookctl.installed"
+if [ "$UPDATE_BOOT" = 1 ]; then
+    "$SSH" 'cat /mnt1/usr/local/bin/l8boot' > "$CHECK_DIR/l8boot.installed"
+    cmp ../boothelper/l8boot "$CHECK_DIR/l8boot.installed"
+fi
 # An existing deny file overrides lhook's built-in defaults, so a default added
 # to this tree would never apply on a device that already has one. Only defaults
 # added after the file first shipped are merged: removing an older default is

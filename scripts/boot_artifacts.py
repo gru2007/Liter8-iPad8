@@ -33,7 +33,7 @@ PASSTHROUGH_IMG4 = [
 TRUST_CACHES = {"StaticTrustCache", "RestoreTrustCache"}
 
 # Workflow profiles whose boot-jit kernel carries the task-access records.
-TASK_ACCESS_PROFILES = {"ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128"}
+TASK_ACCESS_PROFILES = {"ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128", "ipad11,6-j171aap-23H131"}
 
 
 def verify_task_access_records(context: Context, kernel_plan: str) -> None:

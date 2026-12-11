@@ -35,7 +35,12 @@ def hdiutil(arguments: list[object], *, capture: bool = False):
 
 
 def attach(image: Path, *, readonly: bool) -> tuple[str, Path]:
-    arguments: list[object] = ["attach", "-nobrowse", "-owners", "off"]
+    # Ignore ownership only while reading Apple's source image. On the writable
+    # staging image, -owners off makes GNU tar's root ownership ineffective:
+    # macOS 27 stored the SSH payload as host uid/gid 501:20 even though its tar
+    # headers specify 0:0. Enabling ownership lets the privileged extraction
+    # preserve those reviewed owners on disk for the eventual device mount.
+    arguments: list[object] = ["attach", "-nobrowse", "-owners", "off" if readonly else "on"]
     if readonly:
         arguments.append("-readonly")
     arguments.append(image)

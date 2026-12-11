@@ -124,10 +124,11 @@ final class IBECTrustCacheResolverTests: XCTestCase {
         }
     }
 
-    func testOnlyThe23H128ProfileSelectsThePlan() {
+    func testOnlyTheMeasuredIPadPointReleasesSelectThePlan() {
+        let selected: Set<String> = ["ipad11,6-j171aap-23H128", "ipad11,6-j171aap-23H131"]
         for profile in DeviceWorkflowRegistry.profiles {
             let expected: [DeviceIBECAdditionalPlan] =
-                profile.id == "ipad11,6-j171aap-23H128" ? [.allowDuplicateTrustCache] : []
+                selected.contains(profile.id) ? [.allowDuplicateTrustCache] : []
             XCTAssertEqual(profile.bootPlan.normalIBECAdditionalPlans, expected, profile.id)
         }
         XCTAssertEqual(DeviceIBECAdditionalPlan.allowDuplicateTrustCache.rawValue,

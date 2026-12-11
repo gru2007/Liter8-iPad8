@@ -890,6 +890,34 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(payload.is_file())
         self.assertEqual(sha256_file(payload), REVIEWED_PAYLOAD_SHA256)
 
+    def test_sshrd_writable_mount_enforces_payload_ownership(self):
+        result = subprocess.CompletedProcess([], 0, stdout="/dev/disk9 /Volumes/Ramdisk\n")
+        with patch("sshrd.hdiutil", return_value=result) as invoke, \
+                patch("sshrd.os.statvfs") as filesystem:
+            filesystem.return_value.f_flag = 0
+            self.assertEqual(sshrd.attach(self.work / "rd.dmg", readonly=False),
+                             ("/dev/disk9", Path("/Volumes/Ramdisk")))
+        arguments = invoke.call_args.args[0]
+        self.assertEqual(arguments[arguments.index("-owners") + 1], "on")
+        self.assertNotIn("-readonly", arguments)
+
+    def test_sshrd_source_mount_remains_readonly(self):
+        result = subprocess.CompletedProcess([], 0, stdout="/dev/disk9 /Volumes/Ramdisk\n")
+        with patch("sshrd.hdiutil", return_value=result) as invoke:
+            sshrd.attach(self.work / "source.dmg", readonly=True)
+        arguments = invoke.call_args.args[0]
+        self.assertIn("-readonly", arguments)
+        self.assertEqual(arguments[arguments.index("-owners") + 1], "off")
+
+    def test_sshrd_detaches_unexpected_readonly_staging_mount(self):
+        result = subprocess.CompletedProcess([], 0, stdout="/dev/disk9 /Volumes/Ramdisk\n")
+        with patch("sshrd.hdiutil", return_value=result), \
+                patch("sshrd.os.statvfs") as filesystem, patch("sshrd.detach") as detach:
+            filesystem.return_value.f_flag = os.ST_RDONLY
+            with self.assertRaisesRegex(WorkflowError, "mounted read-only"):
+                sshrd.attach(self.work / "rd.dmg", readonly=False)
+        detach.assert_called_once_with("/dev/disk9")
+
     @staticmethod
     def _tool_directory(parent: Path, name: str, body: bytes) -> Path:
         """Create one PATH directory holding a single executable."""
@@ -1225,7 +1253,19 @@ class ContextTests(unittest.TestCase):
         runner = (SCRIPTS.parent / "Sources/Liter8CLI/FirmwareWorkflowRunner.swift").read_text()
         self.assertIn('[ "$step" = cellular ] || no_cellular=', provisioner)
         self.assertIn('note "CommCenter patch" "not used: this board has no baseband"', provisioner)
-        self.assertIn('fdr_library_state="not used: this board has no baseband"', provisioner)
+        # Execute the real FDR verification branch: upstream replaced the old
+        # local state variable with the shared dylib verifier.
+        fdr_check = provisioner.split(
+            'verify_system_dylib "l8coreauth dylib" payload/l8coreauth.dylib /mnt1/usr/lib/l8coreauth.dylib\n', 1
+        )[1].split('# Reported separately from the dylib:', 1)[0]
+        for policy in ("0", "1"):
+            script = ('note() { printf "NOTE %s %s\\n" "$1" "$2"; }; '
+                      'verify_system_dylib() { printf "VERIFY %s\\n" "$1"; };\n' + fdr_check)
+            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                                    env=dict(os.environ, HAS_BASEBAND=policy), check=True)
+            self.assertEqual("VERIFY l8fdr dylib" in result.stdout, policy == "1")
+            if policy == "0":
+                self.assertIn("not used: this board has no baseband", result.stdout)
         self.assertIn('[ "$item" = cellular ] || no_cellular=', fetch)
         self.assertIn('selectedEnvironment["LITER8_HAS_BASEBAND"] = profile.hasBaseband ? "1" : "0"',
                       runner)
@@ -1672,6 +1712,14 @@ class ContextTests(unittest.TestCase):
             ("boot-tfp0", "boot-permissive"),
         )
 
+    def test_tfp0_cannot_override_the_conservative_recovery_plans(self):
+        for patch_txm in (False, True):
+            with self.subTest(patch_txm=patch_txm), patch.dict(
+                os.environ, {"LITER8_DISABLE_TWEAK_HOOKS": "1"}, clear=True
+            ):
+                with self.assertRaisesRegex(WorkflowError, "tfp0 cannot be combined"):
+                    normal_boot_plans(patch_txm=patch_txm, tfp0=True)
+
     def test_boot_sequence_uses_only_firmware_in_the_identity(self):
         # The j171aap 23H30 erase identity has no SPTM/TXM, PMP or WCH, and its
         # profile says so. The absence alone is not enough any more.
@@ -1767,7 +1815,8 @@ class ContextTests(unittest.TestCase):
             optional = re.search(r"optionalPassthroughFirmware: \[(.*?)\]", block, re.S)
             declared[profile_id] = frozenset(
                 re.findall(r'"([^"]+)"', optional[1]) if optional else ())
-        for profile_id in ("ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128"):
+        for profile_id in ("ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128",
+                           "ipad11,6-j171aap-23H131"):
             self.assertEqual(declared.pop(profile_id), J171AAP_OPTIONAL, profile_id)
         self.assertTrue(declared)
         for profile_id, optional in declared.items():
@@ -2051,14 +2100,15 @@ class TaskAccessBootRecordsTests(unittest.TestCase):
                 with self.assertRaises(WorkflowError):
                     verify_task_access_records(context, "boot-jit")
             verify_task_access_records(context, "boot-public")
-            # 23H128 is held to the same check: a stale CLI must not slip past
-            # it because the profile id changed.
-            context.profile_id = "ipad11,6-j171aap-23H128"
-            path.write_text(json.dumps(damaged))
-            with self.assertRaises(WorkflowError):
+            # Every point release keeps the same check: changing the workflow
+            # ID must never let a stale CLI omit the task-access records.
+            for profile in ("ipad11,6-j171aap-23H128", "ipad11,6-j171aap-23H131"):
+                context.profile_id = profile
+                path.write_text(json.dumps(damaged))
+                with self.assertRaises(WorkflowError):
+                    verify_task_access_records(context, "boot-jit")
+                path.write_text(json.dumps(records))
                 verify_task_access_records(context, "boot-jit")
-            path.write_text(json.dumps(records))
-            verify_task_access_records(context, "boot-jit")
             context.profile_id = "iphone11-n104ap-24A435"
             path.write_text(json.dumps(damaged))
             verify_task_access_records(context, "boot-jit")

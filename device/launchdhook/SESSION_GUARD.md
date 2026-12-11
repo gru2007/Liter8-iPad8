@@ -32,6 +32,25 @@ Already loaded dylibs are not unloaded by disable. Do not enable while still
 in SSHRD: it has a different boot session from the normal operating system.
 Do not use `touch .lhook_enabled` with this hook; it no longer grants permission.
 
+App sandboxes on iPad11,6 / 23H128 deny `kern.bootsessionuuid`. The privileged
+parent can still authorize the spawn, but the child's second session check
+used to return false, skipping ElleKit. X 12.46.1 then died in Crashlytics'
+`task_swap_exception_ports` with `EXC_GUARD / SET_EXCEPTION_BEHAVIOR`, because
+`l8excport` never loaded. This was observed on 2026-11-29.
+
+`lhookctl enable` and `l8boot` now publish `.lhook_enabled.boot-time` before
+the existing 36-byte flag. This root-owned, non-writable proof pairs the UUID
+with `kern.boottime`. Only an EPERM/EACCES UUID query may use it, and only
+when the UUID matches the main flag and the boot timeval matches the kernel.
+Missing, truncated, stale, symlink or writable proof files leave injection off;
+other UUID-query failures still fail closed. Disable removes both files.
+Clock changes may invalidate the proof and require `lhookctl enable` again.
+The ordinary UUID path and the flag format remain compatible with a running
+older launchd hook. The new child code still requires updating System-volume
+`lhook` from SSHRD; copying tweaks under `/var/jb` cannot replace that code.
+This correction has host regression coverage; deployment and a repeat boot
+on the iPad are required before claiming it fixes X on hardware.
+
 Build and install from the Mac with mounted, writable SSHRD System `/mnt1`
 and Data `/mnt2`:
 

@@ -41,6 +41,12 @@ Python workflow
 
 Python receives component paths and reviewed boot policy from Swift. It does not contain firmware offsets, signature tables, or `device_class` branches.
 
+A source directory marked `.component-cache.json` contains boot components
+only and must not carry `.extract-complete`. Its real BuildManifest still has
+to match an exact workflow profile. The CLI permits only `get-boot`, `get-rd`,
+`boot`, `boot-rd` and `tweaks` for that cache; CFW construction, restore and
+provisioning require a complete extraction in a separate work directory.
+
 > [!IMPORTANT]
 > A fixture is an oracle, not a lookup table. Runtime resolution must succeed without reading the fixture offset.
 

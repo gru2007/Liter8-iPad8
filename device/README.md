@@ -42,9 +42,11 @@ Commands have deliberately narrow device states:
   TweakInject dylibs ad-hoc (`tweaksign/`), performs the guarded one-time System
   application registration, restarts SpringBoard and verifies `com.jbboot`.
   It refuses registration when container applications already exist.
-- `liter8 fw tweaks` (iPad 8 / 23H30 only) runs after every normal boot, once
+- `liter8 fw tweaks` (iPad11,6 / 23H30, 23H128 or 23H131) runs after every normal boot, once
   the UI is up and ElleKit is installed. It is the single post-boot step for
   the iPad 8 fixes described below, and refuses any other device or build.
+  The 23H131 entry is experimental and has host verification only; see
+  [its preparation record](../docs/runs/IPAD8_J171AAP_23H131.md).
 
 Provisioning also installs the os_log reader as `/var/root/oslog`. A normally
 booted device has no `/usr/bin/log`, so this is the only way to read what a
@@ -160,7 +162,7 @@ switches.
   `l8persona` dormant.
 - `liter8 fw tweaks` (`liter8_tweaks.py activate`) rebuilds, re-syncs anything
   whose hash differs over SSH, runs `lhookctl enable` for this boot session,
-  performs the per-boot and self-healing steps (Karing grant, Marketplace
+  performs the per-boot and self-healing steps (Karing/Clash Mi grants, Marketplace
   eligibility, device preferences, NewTerm/Sileo/TrollDecrypt adapters),
   restarts only the daemons that must load their tweaks after the enable, and
   resprings. `--check` reports without changing anything.
@@ -177,7 +179,7 @@ stays dormant without it.
 | `localauth` | `l8localauth`: SEP-less passcode confirmations | on |
 | `persona` | `l8persona`: install-path persona fallback | on |
 | `files` | `l8files`: Files "On My iPad" | on |
-| `vpn` | `l8vpn` and the per-boot Karing grant | on |
+| `vpn` | `l8vpn`, separate per-boot Karing/Clash Mi grants and nehelper refresh with `localauth` | on |
 | `marketplace` | Marketplace eligibility answers | on |
 | `deviceprefs` | SRD banner flag, AirDrop Everyone without time limit | on |
 | `apps` | NewTerm login adapters, rootless Sileo signature, iCleaner proxy removal, TrollDecrypt launch signature | on |

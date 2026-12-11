@@ -1,0 +1,50 @@
+{
+  "expectedOutputSHA256": "1353f7d6b5f7141ef8e65aa5bb8df1aa210b4c35fdd0ac29f56703bb4630acda",
+  "expectedPatches": [
+    {
+      "id": "ibss.validate-asn1.branch",
+      "offset": 151664,
+      "originalBytes": "01070054",
+      "replacementBytes": "1f2003d5"
+    },
+    {
+      "id": "ibss.validate-asn1.result",
+      "offset": 151668,
+      "originalBytes": "e00314aa",
+      "replacementBytes": "000080d2"
+    },
+    {
+      "id": "ibss.boot-args.adrp",
+      "offset": 165928,
+      "originalBytes": "020700b0",
+      "replacementBytes": "42040090"
+    },
+    {
+      "id": "ibss.boot-args.add",
+      "offset": 165932,
+      "originalBytes": "423c2c91",
+      "replacementBytes": "42803b91"
+    },
+    {
+      "id": "ibss.boot-args.string",
+      "offset": 724704,
+      "originalBytes": "0000000000000000000000000000000000000000000000000000",
+      "replacementBytes": "2d76207764743d2d312072643d6d6430202d726573746f726500"
+    },
+    {
+      "id": "ibec.recovery-nonce.preserve",
+      "offset": 203264,
+      "originalBytes": "48010837",
+      "replacementBytes": "0a000014"
+    }
+  ],
+  "expectedSize": 2190912,
+  "resolver": "ibec-restore",
+  "sha256": "7ec8c75aa1a274572ecc91175edb05f649c4ec79a407f9d6e2ad365742fbf54a",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "iBEC",
+    "device": "iPad11,6"
+  }
+}

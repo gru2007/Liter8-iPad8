@@ -44,7 +44,7 @@ file filesfix       l8files.plist     /var/jb/usr/lib/TweakInject/l8files.plist 
 file filesfix       l8lsreg           /var/jb/usr/bin/l8lsreg                       0755
 marker files        /var/jb/.liter8-files      on
 
-# Karing VPN: karingService consumes a boot-scoped app-group grant.
+# Karing / Clash Mi: each VPN service consumes its own boot-scoped app-group grant.
 file vpnfix         l8vpn.dylib       /var/jb/usr/lib/TweakInject/l8vpn.dylib       0755
 file vpnfix         l8vpn.plist       /var/jb/usr/lib/TweakInject/l8vpn.plist       0644
 file vpnfix         issue             /var/jb/usr/libexec/liter8/l8vpn-issue        0755

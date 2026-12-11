@@ -19,6 +19,29 @@ import XCTest
 final class ReleaseFixtureTests: XCTestCase {
     private var packageRoot: URL { liter8PackageRoot(from: #filePath) }
 
+    func testIPad2673ExactBuildFixtures() throws {
+        let directory = packageRoot.appendingPathComponent("fixtures/23H131/j171aap")
+        let inputs = liter8PrivateFixtureRoot(from: #filePath)
+            .appendingPathComponent("offsets/23H131")
+        guard FileManager.default.fileExists(atPath: inputs.appendingPathComponent("kernelcache").path) else {
+            throw XCTSkip("local 23H131 firmware inputs are absent")
+        }
+        let fixtures = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        XCTAssertEqual(fixtures.count, 19)
+        var checked = 0
+        for path in fixtures {
+            let fixture = try FixtureManifest.load(from: path)
+            XCTAssertEqual(fixture.target.build, "23H131")
+            XCTAssertEqual(fixture.target.board, "j171aap")
+            let component = fixture.target.component
+            let name = component == "iBEC" || component == "iBSS" ? component + ".raw" : component
+            checked += try fixture.verify(binaryAt: inputs.appendingPathComponent(name)).count
+        }
+        XCTAssertEqual(checked, 392)
+    }
+
     /// These manifests pin the **default** boot-argument literals, so the suite
     /// must not inherit `--serial` from whoever ran it. A developer with
     /// `LITER8_SERIAL=1` exported would otherwise see every iBoot fixture fail

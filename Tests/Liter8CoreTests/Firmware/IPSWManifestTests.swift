@@ -3,6 +3,34 @@ import Testing
 @testable import Liter8Core
 
 struct IPSWManifestTests {
+    @Test func ipad2673RequiresItsExactExperimentalIdentity() throws {
+        func identity(version: String = "26.7.3", build: String = "23H131",
+                      board: String = "j171aap", boardID: String = "0x24",
+                      chipID: String = "0x8020", product: String = "iPad11,6") throws -> IPSWIdentity {
+            let manifest: [String: Any] = [
+                "ProductVersion": version, "ProductBuildVersion": build,
+                "SupportedProductTypes": [product],
+                "BuildIdentities": [["ApBoardID": boardID, "ApChipID": chipID,
+                                     "Info": ["DeviceClass": board]]],
+            ]
+            return try IPSWManifestInspector.parse(PropertyListSerialization.data(
+                fromPropertyList: manifest, format: .binary, options: 0))
+        }
+        let target = try identity()
+        #expect(DeviceWorkflowRegistry.profile(for: target) == nil)
+        let profile = DeviceWorkflowRegistry.profile(for: target, includeExperimental: true)
+        #expect(profile?.id == "ipad11,6-j171aap-23H131")
+        #expect(profile?.validationState == .experimental)
+        #expect(profile?.hasBaseband == false)
+        #expect(profile?.bootPlan.supportsTFP0KernelTaskPort == false)
+        for mismatch in [try identity(version: "26.7.2"), try identity(build: "23H132"),
+                         try identity(board: "j172aap", boardID: "0x26", product: "iPad11,7"),
+                         try identity(boardID: "0x25"), try identity(chipID: "0x8030"),
+                         try identity(product: "iPhone12,1")] {
+            #expect(DeviceWorkflowRegistry.profile(for: mismatch, includeExperimental: true) == nil)
+        }
+    }
+
     @Test func parsesIdentityAndSelectsReviewedWorkflow() throws {
         let manifest: [String: Any] = [
             "ProductVersion": "27.0",
@@ -216,7 +244,7 @@ struct IPSWManifestTests {
     /// Only the Wi-Fi iPad skips the cellular step and its iOS 27 CommCenter
     /// resolver; every iPhone profile keeps it.
     @Test func onlyTheWiFiIPadHasNoBaseband() throws {
-        let ipadIDs: Set<String> = ["ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128"]
+        let ipadIDs: Set<String> = ["ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128", "ipad11,6-j171aap-23H131"]
         let ipads = DeviceWorkflowRegistry.profiles.filter { ipadIDs.contains($0.id) }
         #expect(Set(ipads.map(\.id)) == ipadIDs)
         for ipad in ipads {

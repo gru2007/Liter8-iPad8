@@ -82,6 +82,9 @@ with tempfile.TemporaryDirectory(prefix="l8-boot-") as work:
     out = run("auto").stdout
     assert "injection enabled for this boot" in out, out
     assert len(flag.read_bytes()) == 36 and flag.stat().st_mode & 0o777 == 0o644
+    proof = pathlib.Path(str(flag) + ".boot-time")
+    assert proof.read_bytes().startswith(flag.read_bytes() + b"\n")
+    assert proof.stat().st_mode & 0o777 == 0o644
     assert "already enabled" in run("auto").stdout, "second run must not republish"
     print("PASS: PATH links fresh, idempotent and replacing planted entries; "
           "auto-enable only for a well-formed marker")

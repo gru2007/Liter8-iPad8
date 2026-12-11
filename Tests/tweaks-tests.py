@@ -65,7 +65,9 @@ class RegistryTests(unittest.TestCase):
     def test_markers_match_the_paths_the_tweaks_check(self):
         _, markers = registry()
         paths = {name: path for name, path, _ in markers}
-        self.assertIn('"/private' + paths["localauth"], (DEVICE / "localauthfix/l8localauth.m").read_text())
+        # Upstream shares the marker predicate with the additional ACM shims.
+        self.assertIn('"/private' + paths["localauth"], (DEVICE / "localauthfix/l8_hooking.h").read_text())
+        self.assertIn('"l8_hooking.h"', (DEVICE / "localauthfix/l8localauth.m").read_text())
         self.assertIn('"/private' + paths["persona"], (DEVICE / "personafix/l8persona.m").read_text())
         self.assertIn(paths["files"], (DEVICE / "filesfix/l8files.m").read_text())
         self.assertIn("/private" + paths["vpn"], (DEVICE / "vpnfix/l8vpn.c").read_text())
@@ -243,6 +245,20 @@ class FakeDevice:
 
 
 class ActivationTests(unittest.TestCase):
+    def test_explicit_activation_refreshes_sandbox_proof_even_if_root_says_enabled(self):
+        for enabled, check in ((True, False), (True, True), (False, False), (False, True)):
+            device = unittest.mock.Mock()
+            device.ok.return_value = True
+            device.out.side_effect = lambda command: (
+                ("enabled for this boot" if enabled else "disabled for this boot")
+                if command.endswith(" status") else "published")
+            activation = Activation(device, check=check, build=False)
+            with self.subTest(enabled=enabled, check=check), redirect_stdout(io.StringIO()):
+                self.assertTrue(activation.injection())
+            calls = [c.args[0] for c in device.out.call_args_list]
+            self.assertEqual(calls.count(f"{liter8_tweaks.LHOOKCTL} enable"), int(not check))
+            device.write.assert_not_called()
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.payload = Path(self.directory.name)
@@ -280,10 +296,10 @@ class ActivationTests(unittest.TestCase):
         for machine, build in (("iPhone12,1", "24B5110a"), ("iPad11,6", "23H31")):
             device = Booted(machine, build)
             with self.subTest(machine=machine, build=build), redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(TweakError, "validated on iPad11,6 / 23H30 or 23H128 only"):
+                with self.assertRaisesRegex(TweakError, "restricted to iPad11,6 / 23H30, 23H128 or 23H131 only"):
                     self.activation(device).preflight()
                 self.assertEqual(device.commands, [])
-        for build in ("23H30", "23H128"):
+        for build in ("23H30", "23H128", "23H131"):
             activation = self.activation(Booted("iPad11,6", build))
             with self.subTest(build=build), redirect_stdout(io.StringIO()):
                 activation.preflight()
@@ -321,8 +337,95 @@ class ActivationTests(unittest.TestCase):
             self.activation(device).markers()
         self.assertNotIn("/var/jb/.liter8-files", device.fs)
 
+    def test_vpn_auth_restart_is_gated_readonly_and_retried_after_failure(self):
+        for ipad, enabled, auth, check, stamp, changed, success, expected in (
+            (False, True, True, False, "", False, True, False),
+            (True, False, True, False, "", False, True, False),
+            (True, True, False, False, "", False, True, False),
+            (True, True, True, True, "", False, True, False),
+            (True, True, True, False, "boot", False, True, False),
+            (True, True, True, False, "boot", True, True, True),
+            (True, True, True, False, "old-boot", False, True, True),
+            (True, True, True, False, "", False, False, True),
+        ):
+            device = unittest.mock.Mock()
+            device.out.return_value = stamp
+            activation = Activation(device, check=check, build=False)
+            activation.ipad8, activation.boot = ipad, "boot"
+            activation.changed_files = changed
+            activation.on = lambda name: enabled if name == "vpn" else auth
+            activation.kickstart = unittest.mock.Mock(return_value=success)
+            with self.subTest(ipad=ipad, enabled=enabled, auth=auth, check=check, stamp=stamp,
+                              changed=changed, success=success), redirect_stdout(io.StringIO()):
+                activation.vpn_authorization()
+                if expected:
+                    activation.kickstart.assert_called_once_with("system/com.apple.nehelper")
+                else:
+                    activation.kickstart.assert_not_called()
+                self.assertEqual(device.run.called, expected and success)
+                if expected and not success:
+                    self.assertTrue(activation.report.failed)
+
 
 class LogicTests(unittest.TestCase):
+    @staticmethod
+    def group_archive(entries):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name, identifier in entries:
+                data = plistlib.dumps({"MCMMetadataIdentifier": identifier})
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        return buffer.getvalue()
+
+    def test_vpn_groups_are_separate_and_reject_unsafe_paths(self):
+        uuid = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+        tail = f"var/mobile/Containers/Shared/AppGroup/{uuid}/.com.apple.mobile_container_manager.metadata.plist"
+        raw = self.group_archive([(tail, liter8_tweaks.KARING_GROUP),
+                                  ("private/" + tail.replace("BBBB", "CCCC"), liter8_tweaks.CLASHMI_GROUP),
+                                  ("../" + tail, liter8_tweaks.CLASHMI_GROUP),
+                                  ("/" + tail, liter8_tweaks.CLASHMI_GROUP),
+                                  (tail.replace(uuid, "bad-uuid"), liter8_tweaks.CLASHMI_GROUP)])
+        self.assertEqual(liter8_tweaks.vpn_groups(raw, liter8_tweaks.KARING_GROUP), ["/private/" + tail.rsplit("/", 1)[0]])
+        self.assertEqual(liter8_tweaks.vpn_groups(raw, liter8_tweaks.CLASHMI_GROUP),
+                         ["/private/" + tail.replace("BBBB", "CCCC").rsplit("/", 1)[0]])
+
+    def test_vpn_activation_issues_only_matching_client_grants(self):
+        uuid = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+        name = f"var/mobile/Containers/Shared/AppGroup/{uuid}/.com.apple.mobile_container_manager.metadata.plist"
+        raw = self.group_archive([(name, liter8_tweaks.KARING_GROUP),
+                                  (name.replace("BBBB", "CCCC"), liter8_tweaks.CLASHMI_GROUP)])
+        device = unittest.mock.Mock()
+        device.run.return_value = (0, raw)
+        activation = Activation(device, check=False, build=False)
+        activation.on = lambda _: True
+        with redirect_stdout(io.StringIO()):
+            activation.karing()
+        commands = [call.args[0] for call in device.run.call_args_list]
+        issues = [c for c in commands if "l8vpn-issue" in c]
+        self.assertEqual(issues, [
+            f"{liter8_tweaks.LIBEXEC}/l8vpn-issue /private/" + name.rsplit("/", 1)[0],
+            f"{liter8_tweaks.LIBEXEC}/l8vpn-issue /private/" + name.replace("BBBB", "CCCC").rsplit("/", 1)[0] + " clashmi"])
+
+    def test_vpn_disabled_check_missing_and_duplicate_groups_do_not_issue(self):
+        uuid = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+        name = f"var/mobile/Containers/Shared/AppGroup/{uuid}/.com.apple.mobile_container_manager.metadata.plist"
+        one = self.group_archive([(name, liter8_tweaks.CLASHMI_GROUP)])
+        duplicate = self.group_archive([(name, liter8_tweaks.CLASHMI_GROUP),
+                                        (name.replace("BBBB", "CCCC"), liter8_tweaks.CLASHMI_GROUP)])
+        for enabled, check, raw in ((False, False, one), (True, True, one),
+                                    (True, False, self.group_archive([])), (True, False, duplicate)):
+            device = unittest.mock.Mock()
+            device.run.return_value = (0, raw)
+            activation = Activation(device, check=check, build=False)
+            activation.on = lambda _, value=enabled: value
+            with self.subTest(enabled=enabled, check=check, duplicate=raw == duplicate), redirect_stdout(io.StringIO()):
+                activation.karing()
+                self.assertFalse(any("l8vpn-issue" in c.args[0] for c in device.run.call_args_list))
+                if raw == duplicate:
+                    self.assertTrue(activation.report.failed)
+
     def test_eligibility_needs_all_seven_answers(self):
         plist = {f"OS_ELIGIBILITY_DOMAIN_{d}": {"os_eligibility_answer_t": 4,
                                                  "os_eligibility_answer_source_t": 2}

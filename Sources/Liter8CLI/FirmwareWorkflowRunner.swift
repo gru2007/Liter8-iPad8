@@ -257,6 +257,18 @@ enum FirmwareWorkflowRunner {
             )
         }
         let sourceRoot = workDirectory.appendingPathComponent(profile.extractedDirectoryName)
+        // A disk-space-constrained boot cache has a genuine BuildManifest and
+        // only its boot components, not a complete restore tree. Its identity
+        // still goes through the exact profile check above, but it must never
+        // become the source of a partial CFW or a provisioning operation.
+        if FileManager.default.fileExists(
+            atPath: sourceRoot.appendingPathComponent(".component-cache.json").path
+        ), !["get-boot", "get-rd", "boot", "boot-rd", "tweaks"].contains(action) {
+            throw PatchfinderError.invalidFixture(
+                "boot component cache supports only get-boot, get-rd, boot, boot-rd and tweaks; "
+                    + "prepare a complete IPSW in a separate work directory for \(action)"
+            )
+        }
         let context = try FirmwareWorkflowContext.load(
             profile: profile,
             sourceRoot: sourceRoot

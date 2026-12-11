@@ -662,6 +662,38 @@ public enum DeviceWorkflowRegistry {
             ),
             hasBaseband: false
         ),
+        // iPadOS 26.7.3, measured from its own IPSW on 2026-12-12.
+        // Kernel and iBEC resolvers retain all reviewed 23H128 records; raw
+        // input/output digests differ. launchd is byte-identical to 23H128,
+        // while the measured service-cache digest is new. Counts are read
+        // from the target rootfs, not inferred. No 23H131 device boot yet.
+        // See docs/runs/IPAD8_J171AAP_23H131.md.
+        DeviceWorkflowProfile(
+            id: "ipad11,6-j171aap-23H131",
+            productVersion: "26.7.3",
+            build: "23H131",
+            productType: "iPad11,6",
+            deviceClass: "j171aap",
+            chipID: 0x8020,
+            boardID: 0x24,
+            extractedDirectoryName: "iPad_10.2_2020_26.7.3_23H131_Restore",
+            validationState: .experimental,
+            launchdSHA256: "5385426b090d98b3ecbb5822e7391ae85f85e7f92ac438ad5fcd497abf399bdb",
+            launchdCacheSHA256: "b46c210f8a2245f5256c02593228b12d9ebe7b28fbedbb3313bef524e23e61ec",
+            launchdCacheDaemonCount: 672,
+            setupControllerMethodCount: 58,
+            bootPlan: DeviceBootPlan(
+                normalIBSSAdditionalPlans: [],
+                restoreIBSSAdditionalPlans: [],
+                normalIBECAdditionalPlans: [.allowDuplicateTrustCache],
+                preservesIM4PCompression: true,
+                normalBootUsesStaticTrustCache: true,
+                optionalPassthroughFirmware: [
+                    "Ap,SecurePageTableMonitor", "PMP", "WCHFirmwareUpdater",
+                ]
+            ),
+            hasBaseband: false
+        ),
         // iPhone 11 Pro and Pro Max on 27.2, resolver-verified and measured,
         // with no device run on either board. Nothing here was carried over
         // from the n104 24B119 entry.

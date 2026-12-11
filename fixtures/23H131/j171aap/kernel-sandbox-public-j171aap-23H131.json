@@ -1,0 +1,80 @@
+{
+  "expectedOutputSHA256": "cb095a471f0e34e4e49f329d78c4aad1f7aa9e0a61d7c4b54b9ef60689c484c1",
+  "expectedPatches": [
+    {
+      "id": "kernel.sandbox.vnode-check-exec.target",
+      "offset": 15508608,
+      "originalBytes": "0c5d7e02",
+      "replacementBytes": "64ab7d02"
+    },
+    {
+      "id": "kernel.sandbox.file-check-mmap.result",
+      "offset": 41790308,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "000080d2"
+    },
+    {
+      "id": "kernel.sandbox.file-check-mmap.return",
+      "offset": 41790312,
+      "originalBytes": "fc6fbda9",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.sandbox.mount-check-mount.result",
+      "offset": 41783692,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "000080d2"
+    },
+    {
+      "id": "kernel.sandbox.mount-check-mount.return",
+      "offset": 41783696,
+      "originalBytes": "fc6fbda9",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.sandbox.mount-check-remount.result",
+      "offset": 41783252,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "000080d2"
+    },
+    {
+      "id": "kernel.sandbox.mount-check-remount.return",
+      "offset": 41783256,
+      "originalBytes": "fc6fbca9",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.sandbox.mount-check-unmount.result",
+      "offset": 41782848,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "000080d2"
+    },
+    {
+      "id": "kernel.sandbox.mount-check-unmount.return",
+      "offset": 41782852,
+      "originalBytes": "fc6fbca9",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.sandbox.vnode-check-rename.result",
+      "offset": 41760728,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "000080d2"
+    },
+    {
+      "id": "kernel.sandbox.vnode-check-rename.return",
+      "offset": 41760732,
+      "originalBytes": "e923b96d",
+      "replacementBytes": "c0035fd6"
+    }
+  ],
+  "expectedSize": 59064320,
+  "resolver": "kernel-sandbox-compatibility",
+  "sha256": "6ac00d96b20c98c1b00dc3c35b7e71c5288aaa7e70f8240a867c1f04a8af44aa",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "kernelcache",
+    "device": "iPad11,6"
+  }
+}

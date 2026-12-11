@@ -377,10 +377,13 @@ public enum KernelResolverProfileRegistry {
             // offsets shifted by the new layout. The ACM roster reuses the
             // 23H30 shapes because all 25 still match one distinct function
             // each; give this build its own variant if one ever has to change.
-            // See docs/runs/IPAD8_J171AAP_23H128.md.
+            // 23H131 (26.7.3) ships this exact fingerprint as well. Its raw
+            // kernel differs, but all ten checked kernel/iBEC plans preserve
+            // the 23H128 sites and pre-images; keep one fingerprint owner.
+            // See docs/runs/IPAD8_J171AAP_23H128.md and IPAD8_J171AAP_23H131.md.
             id: "ios26-23H128-j171aap",
             productVersion: "26.7.2",
-            builds: ["23H128"],
+            builds: ["23H128", "23H131"],
             boards: ["j171aap", "j172aap"],
             component: "kernelcache.release.ipad11b",
             embeddedFingerprint: "xnu-12377.162.13.701.45~1/RELEASE_ARM64_T8020",

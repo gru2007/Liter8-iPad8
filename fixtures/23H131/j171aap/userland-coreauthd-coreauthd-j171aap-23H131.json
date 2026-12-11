@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256": "a5f9f37bfff906e74e2e136de1d35aedad49b79cb7dc39e6bc864a80c877efd9",
+  "expectedPatches": [
+    {
+      "id": "coreauthd.dto-ratchet.start-controller",
+      "offset": 32252,
+      "originalBytes": "c9da0094",
+      "replacementBytes": "1f2003d5"
+    }
+  ],
+  "expectedSize": 482624,
+  "resolver": "coreauthd",
+  "sha256": "a2d4ef474763ce91a369946d7f7b51d77d800a86fd13843c48267e5fe1c21d08",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "coreauthd",
+    "device": "iPad11,6"
+  }
+}

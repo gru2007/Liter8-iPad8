@@ -3,6 +3,21 @@ import XCTest
 @testable import Liter8Core
 
 final class FirmwareProfileTests: XCTestCase {
+    func testIPadPointReleasesShareOneMeasuredKernelFingerprint() throws {
+        let previous = try XCTUnwrap(KernelResolverProfileRegistry.profiles.first {
+            $0.covers(build: "23H128")
+        })
+        let current = try XCTUnwrap(KernelResolverProfileRegistry.profiles.first {
+            $0.covers(build: "23H131")
+        })
+        XCTAssertEqual(current.id, previous.id)
+        XCTAssertEqual(current.embeddedFingerprint, "xnu-12377.162.13.701.45~1/RELEASE_ARM64_T8020")
+        XCTAssertEqual(current.variants(for: KernelCredentialManagerResolver.name)?.signature,
+                       previous.variants(for: KernelCredentialManagerResolver.name)?.signature)
+        XCTAssertNil(KernelResolverProfileRegistry.detect(in: BinaryImage(data:
+            Data("xnu-12377.162.13.701.45~99/RELEASE_ARM64_T8020".utf8))))
+    }
+
     func testKnownKernelFingerprintsSelectTheirBuildProfiles() throws {
         for expected in KernelResolverProfileRegistry.profiles {
             // Real kernelcaches contain the XNU fingerprint among unrelated

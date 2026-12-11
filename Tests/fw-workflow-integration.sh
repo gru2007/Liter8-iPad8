@@ -183,4 +183,34 @@ test ! -e "$BAD_WORK_DIR/escaped"
 IPSW_SRC=/deliberately/wrong-tree WORK_DIR="$WORK_DIR" \
     "$PATCHER" fw verify-cfw --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
 
+# A boot-only cache has a real identity but cannot produce a complete CFW.
+# Refuse before dispatching even a mocked build helper; boot construction
+# still uses the same independently validated Swift context.
+cp "$RESOURCE_DIR/scripts/verify_cfw.py" "$RESOURCE_DIR/scripts/get_boot.py"
+cat > "$RESOURCE_DIR/scripts/make_cfw.py" <<'PY'
+from pathlib import Path
+Path('unexpected-cfw-dispatch').write_text('must not run')
+PY
+touch "$WORK_DIR/iPhone12,1_27.0_24A5390f_Restore/.component-cache.json"
+if WORK_DIR="$WORK_DIR" "$PATCHER" fw make-cfw --python /usr/bin/python3 \
+    --resource-dir "$RESOURCE_DIR" > "$TEST_ROOT/component-cache-refusal.log" 2>&1; then
+    echo "boot component cache unexpectedly accepted as a CFW source" >&2
+    exit 1
+fi
+grep -q 'boot component cache supports only' "$TEST_ROOT/component-cache-refusal.log"
+test ! -e "$WORK_DIR/unexpected-cfw-dispatch"
+touch "$TEST_ROOT/dummy-ticket.im4m"
+if WORK_DIR="$WORK_DIR" "$PATCHER" fw get-boot --no-tweaks --tfp0 \
+    --ticket "$TEST_ROOT/dummy-ticket.im4m" --python /usr/bin/python3 \
+    --resource-dir "$RESOURCE_DIR" > "$TEST_ROOT/incompatible-boot-options.log" 2>&1; then
+    echo "incompatible recovery/tfp0 options unexpectedly accepted" >&2
+    exit 1
+fi
+grep -q -- '--tfp0 cannot be combined with --no-tweaks' "$TEST_ROOT/incompatible-boot-options.log"
+WORK_DIR="$WORK_DIR" "$PATCHER" fw get-boot --ticket "$TEST_ROOT/dummy-ticket.im4m" \
+    --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+rm "$WORK_DIR/iPhone12,1_27.0_24A5390f_Restore/.component-cache.json"
+IPSW_SRC=/deliberately/wrong-tree WORK_DIR="$WORK_DIR" \
+    "$PATCHER" fw verify-cfw --python /usr/bin/python3 --resource-dir "$RESOURCE_DIR"
+
 echo "fw workflow integration: passed"
