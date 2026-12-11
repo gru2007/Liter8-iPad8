@@ -24,8 +24,11 @@ import Foundation
 ///
 /// These are deliberately NOT part of `boot-public`. They weaken code signing
 /// for every process, so they live in the separate `boot-jit` plan, which `fw
-/// get-boot` builds unless `--no-tweaks` is given. On a kernel profile without
-/// the opt-in these add nothing to it.
+/// get-boot` builds unless `--no-tweaks` is given. On a kernel profile without the opt-in they
+/// contribute nothing, but `boot-jit` is still not identical to `boot-public`:
+/// it also clears the exception-port behavior enforcement byte, and that
+/// resolver is unconditional. Measured on both 24B119 and 24B5099f, where
+/// `boot-public` resolves 134 records and `boot-jit` resolves 135.
 public enum KernelCodeSigningResolver {
     /// Opt-in variant key a kernel profile sets to request these patches.
     static let variantKey = "kernel-codesign-invalid"
@@ -59,6 +62,8 @@ public enum KernelOptInResolvers {
             return KernelCodeSigningResolver.variantKey
         case KernelTaskAccessResolver.name:
             return KernelTaskAccessResolver.variantKey
+        case KernelBootTFP0Resolver.name:
+            return KernelTFP0Resolver.variantKey
         default:
             return nil
         }

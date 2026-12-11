@@ -115,7 +115,7 @@ def has_txm(components: dict[str, str], mode: str) -> bool:
     return has_monitor
 
 
-def normal_boot_plans(*, patch_txm: bool) -> tuple[str, str | None]:
+def normal_boot_plans(*, patch_txm: bool, tfp0: bool = False) -> tuple[str, str | None]:
     """Kernel and TXM plans for a normal boot, as (kernel_plan, txm_plan).
 
     Every normal boot is built for runtime function hooks with TXM's policy
@@ -131,14 +131,17 @@ def normal_boot_plans(*, patch_txm: bool) -> tuple[str, str | None]:
     patch is wrong on a new build: kernel boot-public and TXM boot. The CLI
     always writes LITER8_DISABLE_TWEAK_HOOKS as "0" or "1"; unset (a direct
     script run) keeps the default, and any other value is refused rather than
-    guessed.
+    guessed. tfp0 selects boot-tfp0 only for an explicitly opted-in profile
+    and cannot be combined with the conservative recovery plans.
     """
     switch = os.environ.get("LITER8_DISABLE_TWEAK_HOOKS", "0")
     if switch not in {"0", "1"}:
         raise WorkflowError(f"LITER8_DISABLE_TWEAK_HOOKS must be 0 or 1, not {switch!r}")
+    if switch == "1" and tfp0:
+        raise WorkflowError("tfp0 cannot be combined with disabled tweak hooks")
     if switch == "1":
         return "boot-public", "boot" if patch_txm else None
-    return "boot-jit", "boot-permissive" if patch_txm else None
+    return ("boot-tfp0" if tfp0 else "boot-jit"), "boot-permissive" if patch_txm else None
 
 
 def ticket_from_environment() -> Path:
@@ -233,7 +236,10 @@ def build_normal_boot() -> None:
         optional_firmware=context.optional_passthrough_firmware,
     )
     patch_txm = has_txm(context.components, "normal")
-    kernel_plan, txm_plan = normal_boot_plans(patch_txm=patch_txm)
+    kernel_plan, txm_plan = normal_boot_plans(
+        patch_txm=patch_txm,
+        tfp0=os.environ.get("LITER8_TFP0") == "1",
+    )
 
     # Build beside .liter8 first. A failed resolver or signing step leaves the
     # operator's previous Ramdisk directory intact.

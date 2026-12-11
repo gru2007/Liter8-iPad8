@@ -362,6 +362,12 @@ struct Firmware: ParsableCommand {
         )
         var disableTweakHooks = false
 
+        @Flag(
+            name: .customLong("tfp0"),
+            help: "Add the iPhone 11 task_for_pid(0) patches for libkrw0-tfp0."
+        )
+        var tfp0 = false
+
         @OptionGroup var common: FirmwareCommonOptions
         @OptionGroup var prepared: FirmwarePreparedOptions
         @OptionGroup var serial: SerialConsoleOption
@@ -378,6 +384,10 @@ struct Firmware: ParsableCommand {
             var environment = serial.environment
                 .merging(demotion.environment) { _, new in new }
             environment["LITER8_DISABLE_TWEAK_HOOKS"] = disableTweakHooks ? "1" : "0"
+            environment["LITER8_TFP0"] = tfp0 ? "1" : "0"
+            if disableTweakHooks && tfp0 {
+                throw ValidationError("--tfp0 cannot be combined with --no-tweaks")
+            }
             try runPreparedFirmwareAction(
                 "get-boot", common: common, prepared: prepared,
                 ticket: resolved,

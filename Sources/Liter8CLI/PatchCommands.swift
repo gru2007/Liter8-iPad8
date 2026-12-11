@@ -27,7 +27,7 @@ COMPONENTS AND PLANS:
               credential-manager, sandbox, sandbox-public, ppl-allow-invalid,
               ppl-debug-entitlements, amfi-developer-mode,
               vm-fault-cs-bypass, vm-map-protect, task-access, valeria,
-              exception-port, boot, boot-public, boot-jit, diagnostic
+              exception-port, boot, boot-public, boot-jit, boot-tfp0, diagnostic
   txm         restore, boot, debug-mapping, boot-debug, permissive-flags,
               boot-permissive
   userland    restored-fdr, asr, coreauthd, ctkd, mobileactivationd, commcenter

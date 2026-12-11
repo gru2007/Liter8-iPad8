@@ -2,6 +2,7 @@
 .swiftpm/
 .vscode/
 .liter8/
+.liter8-*/
 # Same role as .liter8/ for an explicitly named work directory: extracted IPSW
 # components, decrypted rootfs images and their mounts. Tens of GB of Apple
 # firmware that must never be committed.
@@ -39,13 +40,19 @@ device/coreauthfix/l8coreauth.dylib
 device/remotexpcfix/l8remotepairing.dylib
 # Built by device/fdrfix/build.sh, reproduced from source each run.
 device/fdrfix/l8fdr.dylib
+device/keychainprobe/l8keychain.dylib
+device/acmucfix/l8acmuc.dylib
 device/fdrfix/l8radio
+# Built by device/wififix/build.sh, reproduced from source each run.
+device/wififix/l8wifi.dylib
 # Built by device/launchdhook/build.sh, reproduced from source each run.
 device/launchdhook/lhookctl
 # Built by device/localauthfix/build.sh, reproduced from source each run.
 device/localauthfix/l8localauth.dylib
 # Built by device/personafix/build.sh, reproduced from source each run.
 device/personafix/l8persona.dylib
+# Built by device/trustdfix/build.sh, reproduced from source each run.
+device/trustdfix/l8trustd.dylib
 # Host-built/downloaded device payloads; always reproduced by fetch_payloads.sh.
 device/payload/
 .run-ios272b4/
@@ -81,3 +88,13 @@ device/spawnprobe/personaalloc
 /device/excportfix/l8excport.dylib
 /device/launchdhook/l8icons.dylib
 /device/trolldecryptfix/writer
+
+.ios272r/
+
+# 27.3 beta 1 work dirs
+.ios273/
+.ios273-pro/
+# 27.2.1 work dirs
+.ios2721/
+.ios2721-pro/
+.ios2721-pro-d431/
