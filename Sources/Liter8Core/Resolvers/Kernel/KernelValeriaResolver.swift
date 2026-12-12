@@ -18,10 +18,11 @@ public struct KernelValeriaResolver: Sendable {
 
     public init() {}
 
-    /// Preserve upstream's repair on existing/unknown inputs. Omit it only
-    /// when an exact detected profile explicitly selects the older public plan.
-    static func requiredRecords(in image: BinaryImage) throws -> [PatchRecord] {
-        if KernelResolverProfileRegistry.detect(in: image)?.includesValeriaRepair == false {
+    /// Records for the composite boot plans. A kernel profile may omit this
+    /// family; its cave follows the scoped Sandbox shim's predecessor, which
+    /// not every kernel has. `resolve` itself never skips.
+    static func compositeRecords(in image: BinaryImage) throws -> [PatchRecord] {
+        if KernelResolverProfileRegistry.detect(in: image)?.omittedResolvers.contains(name) == true {
             return []
         }
         return try Self().resolve(in: image)

@@ -33,6 +33,18 @@ enum Survey {
         "ibec-force-pinot-id": "--pinot-id",
     ]
 
+    /// Plans whose target hardware is absent on some boards, and the driver
+    /// string that decides it. Without this a board that simply does not have
+    /// the hardware reports a resolver failure, which is indistinguishable
+    /// from the signature having stopped matching on a board that does.
+    ///
+    /// `ibec-force-pinot-id` is the other Pinot plan and is not listed: it is
+    /// already reported as needing `--pinot-id` above and never reaches this
+    /// check. See `IBECPinotDriver` for the 24B119 measurement.
+    private static let requiresDriver = [
+        "ibec-ignore-pinot-failure": IBECPinotDriver.environmentVariable,
+    ]
+
     private struct Candidate {
         let url: URL
         let fourcc: String
@@ -68,6 +80,13 @@ enum Survey {
             reportKernelIdentity(kernel.image)
         }
 
+        // Opt-in kernel plans (PPL, code-signing-invalid) run only when this
+        // profile registers them; on a known profile without the opt-in their
+        // "no candidate" is expected, not a porting failure. An unregistered
+        // kernel still probes them.
+        let kernelProfile = candidates.first(where: { $0.fourcc == "krnl" })
+            .flatMap { KernelResolverProfileRegistry.detect(in: $0.image) }
+
         var rows: [Row] = []
         for component in ["iboot", "txm", "kernel"] {
             guard let plans = resolverGroups[component] else { continue }
@@ -78,7 +97,19 @@ enum Survey {
                                     note: "skipped, needs \(argument)"))
                     continue
                 }
+                if component == "kernel", let profile = kernelProfile,
+                   KernelOptInResolvers.isUnused(resolver: resolver, by: profile) {
+                    rows.append(Row(component: component, plan: plan, count: nil,
+                                    note: "skipped, not used by \(profile.id)"))
+                    continue
+                }
                 guard let candidate = artifact(for: component, plan: plan, in: candidates) else {
+                    continue
+                }
+                if let driver = requiresDriver[plan],
+                   candidate.image.findAll(utf8: driver).isEmpty {
+                    rows.append(Row(component: component, plan: plan, count: nil,
+                                    note: "skipped, no \(driver) in this \(candidate.fourcc)"))
                     continue
                 }
                 do {

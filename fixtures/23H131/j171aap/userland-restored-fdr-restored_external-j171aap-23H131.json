@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256": "10a7843a8a08062a2bf0db044a2b3046e471b0e38e26634dbe85ca9cf2b9f0d8",
+  "expectedPatches": [
+    {
+      "id": "restored-external.fdr-result",
+      "offset": 512356,
+      "originalBytes": "e0031aaa",
+      "replacementBytes": "000080d2"
+    }
+  ],
+  "expectedSize": 3271872,
+  "resolver": "restored-external-fdr",
+  "sha256": "cf2f43560889dee2b5ebc0bb114eb5d2689580dbfafa6ea93cb5f1ebaa45b0c0",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "restored_external",
+    "device": "iPad11,6"
+  }
+}

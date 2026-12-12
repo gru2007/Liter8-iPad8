@@ -3,6 +3,34 @@ import Testing
 @testable import Liter8Core
 
 struct IPSWManifestTests {
+    @Test func ipad2673RequiresItsExactExperimentalIdentity() throws {
+        func identity(version: String = "26.7.3", build: String = "23H131",
+                      board: String = "j171aap", boardID: String = "0x24",
+                      chipID: String = "0x8020", product: String = "iPad11,6") throws -> IPSWIdentity {
+            let manifest: [String: Any] = [
+                "ProductVersion": version, "ProductBuildVersion": build,
+                "SupportedProductTypes": [product],
+                "BuildIdentities": [["ApBoardID": boardID, "ApChipID": chipID,
+                                     "Info": ["DeviceClass": board]]],
+            ]
+            return try IPSWManifestInspector.parse(PropertyListSerialization.data(
+                fromPropertyList: manifest, format: .binary, options: 0))
+        }
+        let target = try identity()
+        #expect(DeviceWorkflowRegistry.profile(for: target) == nil)
+        let profile = DeviceWorkflowRegistry.profile(for: target, includeExperimental: true)
+        #expect(profile?.id == "ipad11,6-j171aap-23H131")
+        #expect(profile?.validationState == .experimental)
+        #expect(profile?.hasBaseband == false)
+        #expect(profile?.bootPlan.supportsTFP0KernelTaskPort == false)
+        for mismatch in [try identity(version: "26.7.2"), try identity(build: "23H132"),
+                         try identity(board: "j172aap", boardID: "0x26", product: "iPad11,7"),
+                         try identity(boardID: "0x25"), try identity(chipID: "0x8030"),
+                         try identity(product: "iPhone12,1")] {
+            #expect(DeviceWorkflowRegistry.profile(for: mismatch, includeExperimental: true) == nil)
+        }
+    }
+
     @Test func parsesIdentityAndSelectsReviewedWorkflow() throws {
         let manifest: [String: Any] = [
             "ProductVersion": "27.0",
@@ -199,7 +227,7 @@ struct IPSWManifestTests {
 
     /// Both Pro boards read their guards from the one root filesystem the
     /// 24A437 IPSW ships, so a change to either entry alone is a mistake.
-    @Test(arguments: ["24A437", "24A446"])
+    @Test(arguments: ["24A437", "24A446", "24B119"])
     func proBoardsShareTheirMeasuredGuards(build: String) {
         let pro = DeviceWorkflowRegistry.profiles.filter {
             $0.build == build && $0.deviceClass.hasPrefix("d4")
@@ -211,5 +239,75 @@ struct IPSWManifestTests {
         #expect(Set(pro.map(\.setupControllerMethodCount)).count == 1)
         #expect(Set(pro.map(\.extractedDirectoryName)).count == 1)
         #expect(Set(pro.map(\.boardID)) == [0x06, 0x02])
+    }
+
+    /// Only the Wi-Fi iPad skips the cellular step and its iOS 27 CommCenter
+    /// resolver; every iPhone profile keeps it.
+    @Test func onlyTheWiFiIPadHasNoBaseband() throws {
+        let ipadIDs: Set<String> = ["ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128", "ipad11,6-j171aap-23H131"]
+        let ipads = DeviceWorkflowRegistry.profiles.filter { ipadIDs.contains($0.id) }
+        #expect(Set(ipads.map(\.id)) == ipadIDs)
+        for ipad in ipads {
+            #expect(ipad.hasBaseband == false, "\(ipad.id)")
+            #expect(ipad.validationState == .experimental, "\(ipad.id)")
+            #expect(ipad.bootPlan.optionalPassthroughFirmware.sorted()
+                == ["Ap,SecurePageTableMonitor", "PMP", "WCHFirmwareUpdater"], "\(ipad.id)")
+            #expect(ipad.bootPlan.preservesIM4PCompression, "\(ipad.id)")
+            #expect(ipad.bootPlan.normalBootUsesStaticTrustCache, "\(ipad.id)")
+        }
+        for profile in DeviceWorkflowRegistry.profiles where !ipadIDs.contains(profile.id) {
+            #expect(profile.hasBaseband, "\(profile.id)")
+            #expect(profile.productType.hasPrefix("iPhone"), "\(profile.id)")
+            #expect(profile.bootPlan.optionalPassthroughFirmware.isEmpty, "\(profile.id)")
+        }
+    }
+
+    /// 27.2 on the Pro boards must behave exactly like 27.0 did: ambiguous
+    /// until a board is named, refused without `--experimental`, and never
+    /// answering with the iPhone 11 entry that shares this build ID.
+    ///
+    /// The identity here is the real one from
+    /// `iPhone12,3,iPhone12,5_27.2_24B119_Restore.ipsw`.
+    @Test func proBoardsOn272AreExperimentalAndBoardDisambiguated() throws {
+        let manifest: [String: Any] = [
+            "ProductVersion": "27.2",
+            "ProductBuildVersion": "24B119",
+            "SupportedProductTypes": ["iPhone12,3", "iPhone12,5"],
+            "BuildIdentities": [
+                ["ApBoardID": "0x06", "ApChipID": "0x8030",
+                 "Info": ["DeviceClass": "d421ap"]],
+                ["ApBoardID": "0x02", "ApChipID": "0x8030",
+                 "Info": ["DeviceClass": "d431ap"]],
+            ],
+        ]
+        let data = try PropertyListSerialization.data(
+            fromPropertyList: manifest, format: .binary, options: 0
+        )
+        let identity = try IPSWManifestInspector.parse(data)
+
+        // Neither board has a device run, so the default lookup must refuse
+        // even though a reviewed n104 entry exists for this same build.
+        #expect(DeviceWorkflowRegistry.matchingProfiles(for: identity).isEmpty)
+
+        let both = DeviceWorkflowRegistry.matchingProfiles(
+            for: identity, includeExperimental: true
+        )
+        #expect(both.count == 2)
+        #expect(DeviceWorkflowRegistry.profile(for: identity, includeExperimental: true) == nil)
+
+        for (board, expected) in [
+            ("d421ap", "iphone12,3-d421ap-24B119"),
+            ("d431ap", "iphone12,5-d431ap-24B119"),
+        ] {
+            let picked = DeviceWorkflowRegistry.profile(
+                for: identity, includeExperimental: true, board: board
+            )
+            #expect(picked?.id == expected)
+            #expect(picked?.validationState == .experimental)
+        }
+
+        // The reviewed iPhone 11 entry shares the build and the chip ID and
+        // differs only in board ID, so it must not match this IPSW at all.
+        #expect(!both.contains { $0.deviceClass == "n104ap" })
     }
 }

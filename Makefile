@@ -2,7 +2,7 @@ SWIFT ?= swift
 PREFIX ?= /usr/local
 DESTDIR ?=
 
-.PHONY: all build release setup test test-fixtures test-full test-e2e integration check install clean
+.PHONY: all build release setup test test-host-files test-fixtures test-full test-e2e integration check install clean
 
 # Debug is the normal development build and keeps repeated CLI runs fast.
 all: build
@@ -23,6 +23,11 @@ test:
 	# the deliberately duplicated production-wiring check have separate tiers.
 	$(SWIFT) test --skip KernelFixtureTests --skip KernelEndToEndTests --skip ReleaseFixtureTests
 
+# Standard-library file safety tests; no Swift build, firmware or device.
+test-host-files:
+	python3 Tests/host-file-safety-tests.py
+	python3 Tests/rootfs-cleanup-tests.py
+
 test-fixtures:
 	# Resolve each beta-4 and 24A435 component once per process. The tests still
 	# verify exact offsets, preimages, replacements and complete output hashes.
@@ -41,11 +46,28 @@ test-e2e:
 	$(SWIFT) test -c release --filter KernelEndToEndTests
 
 # Exercise the real CLI handoff without requiring a multi-gigabyte IPSW.
-integration: build
+integration: build test-host-files
 	bash Tests/fw-workflow-integration.sh
 	python3 Tests/ipsw-robustness-integration.py
 	python3 Tests/firmware-container-integration.py
 	python3 Tests/python-workflow-tests.py
+	# The session guard that decides whether launchd injects. Compiles the
+	# header's probe and exercises absent, legacy-empty, malformed, stale and
+	# current markers. Boot-critical and otherwise uncovered by any target.
+	python3 Tests/lhook-session-tests.py
+	# The AirPort credential shim: compiles the real source for the host with
+	# redirected paths and checks which keychain item it claims, which it
+	# leaves alone, and that it stays inert without its marker.
+	python3 Tests/l8wifi-tests.py
+	python3 Tests/lhook-installer-tests.py
+	# The per-boot helper: SSH PATH links in a world-writable /tmp and the
+	# lhook auto-enable opt-in, compiled for the host with redirected paths.
+	python3 Tests/l8boot-tests.py
+	python3 Tests/tweaks-tests.py
+	python3 Tests/vpnfix-tests.py
+	# Scoped help and per-action option isolation. Needs no firmware: the checks
+	# that want one skip unless MACHO, KERNEL and IM4P are exported.
+	zsh Tests/cli_assert.sh .build/debug/liter8
 
 check: test-full test-e2e integration
 

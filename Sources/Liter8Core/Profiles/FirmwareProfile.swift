@@ -47,10 +47,12 @@ public struct KernelResolverProfile: Equatable, Sendable {
     public let boards: [String]
     public let component: String
     public let embeddedFingerprint: String
-    /// The Valeria repair needs a separately validated executable cave.
-    /// iPad 8 has no such evidence; its experimental public plan omits it.
-    public let includesValeriaRepair: Bool
     public let resolverVariants: [String: ResolverVariantProfile]
+    /// Optional patch families this kernel leaves out of the composite boot
+    /// plans, because they have not been ported to it. Naming one here is an
+    /// explicit, reviewed decision; a kernel without a profile still has to
+    /// resolve every family.
+    public let omittedResolvers: Set<String>
 
     public init(
         id: String,
@@ -60,7 +62,7 @@ public struct KernelResolverProfile: Equatable, Sendable {
         component: String,
         embeddedFingerprint: String,
         resolverVariants: [String: ResolverVariantProfile],
-        includesValeriaRepair: Bool = true
+        omittedResolvers: Set<String> = []
     ) {
         self.id = id
         self.productVersion = productVersion
@@ -69,7 +71,7 @@ public struct KernelResolverProfile: Equatable, Sendable {
         self.component = component
         self.embeddedFingerprint = embeddedFingerprint
         self.resolverVariants = resolverVariants
-        self.includesValeriaRepair = includesValeriaRepair
+        self.omittedResolvers = omittedResolvers
     }
 
     /// Whether this profile covers a specific Apple build ID.
@@ -81,6 +83,11 @@ public struct KernelResolverProfile: Equatable, Sendable {
         resolverVariants[resolver]
     }
 }
+
+private let tfp0Variant = ResolverVariantProfile(
+    signature: KernelTFP0Resolver.signatureID,
+    payload: KernelTFP0Resolver.payloadID
+)
 
 /// The reviewed build-to-variant map.
 ///
@@ -149,6 +156,7 @@ public enum KernelResolverProfileRegistry {
                     signature: "ios27-24A435-acm-v1",
                     payload: "acm-return-success-v1"
                 ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
             ]
         ),
         KernelResolverProfile(
@@ -168,6 +176,7 @@ public enum KernelResolverProfileRegistry {
                     signature: "ios272-24B5084k-acm-v1",
                     payload: "acm-return-success-v1"
                 ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
             ]
         ),
         KernelResolverProfile(
@@ -189,6 +198,7 @@ public enum KernelResolverProfileRegistry {
                     signature: "ios272b2-24B5089g-acm-v1",
                     payload: "acm-return-success-v1"
                 ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
             ]
         ),
         KernelResolverProfile(
@@ -207,13 +217,115 @@ public enum KernelResolverProfileRegistry {
                     signature: "ios272b3-24B5099f-acm-v1",
                     payload: "acm-return-success-v1"
                 ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
             ]
         ),
         KernelResolverProfile(
-            // Exact 23H30 A12 kernel. Only j171aap has a workflow profile.
-            // ACM has 25 distinct entries; updateAnalytics is not recovered.
-            // The public plan has 118 records. Scoped sandbox and Valeria
-            // caves are unverified. See docs/plans/IPAD8_26_7_1_PORT.md.
+            // Fourth 27.2 seed, fourth XNU string.
+            id: "ios272b4-24B5110a-n104ap",
+            productVersion: "27.2 beta 4",
+            builds: ["24B5110a"],
+            boards: ["n104ap"],
+            component: "kernelcache.release.iphone12b",
+            embeddedFingerprint: "xnu-13432.42.3~13/RELEASE_ARM64_T8030",
+            resolverVariants: [
+                // Shape-identical to beta 3; see
+                // KernelCredentialManagerSignatures.release24B5110aV1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios272b4-24B5110a-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
+            ]
+        ),
+        KernelResolverProfile(
+            // The 27.2 release build, and the fifth distinct 27.2 XNU string.
+            // It shares beta 4's base version and differs only in the build
+            // suffix (~28 against ~13), but `detect` matches the whole string,
+            // so that is a different fingerprint and needs its own entry.
+            //
+            // 24B156 (27.2.1) is this build's point release and the 24A446
+            // relationship again: byte-identical kernelcache apart from
+            // UUID/version metadata, identical records on both caches.
+            // One ACM family, in `builds` together, like 24A435/24A437/24A446.
+            id: "ios272-24B119-n104ap",
+            productVersion: "27.2, 27.2.1",
+            builds: ["24B119", "24B156"],
+            // The 11 Pro and Pro Max ship a different kernelcache from the
+            // iPhone 11 (`kernelcache.release.iphone12`, 67862528 bytes against
+            // iphone12b's 67796992) but it embeds the same XNU string, so
+            // `detect` selects this profile for all three boards and they
+            // cannot be split into separate entries: two profiles sharing one
+            // fingerprint make `detect` return nil for both.
+            //
+            // Measured on the iPhone12,3/iPhone12,5 24B119 IPSW rather than
+            // assumed from the shared build ID. Every kernel plan resolves on
+            // the Pro kernelcache with the record count this build produces on
+            // n104: credential-manager 52, sep 32, sandbox 46, restore 20,
+            // boot 169, aks 22, diagnostic 42, valeria 15. `acm-probe` against
+            // ios272-24B119-acm-v1 reports 24/26 exact with only the two
+            // scored entries ambiguous, which is what a family looks like on
+            // the build it was recorded from. Offsets differ between the two
+            // kernelcaches, as they must: they are rediscovered per image.
+            boards: ["n104ap", "d421ap", "d431ap"],
+            component: "kernelcache.release.iphone12b",
+            embeddedFingerprint: "xnu-13432.42.3~28/RELEASE_ARM64_T8030",
+            resolverVariants: [
+                // Shape-identical to beta 4; see
+                // KernelCredentialManagerSignatures.release24B119V1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios272-24B119-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
+            ]
+        ),
+        KernelResolverProfile(
+            // First 27.3 seed, sixth distinct 27.x XNU string, so a new
+            // profile. Both shipped IPSWs were measured, not assumed from the
+            // shared build ID: the iPhone 11 kernelcache
+            // (`kernelcache.release.iphone12b`, 69304320 bytes) and the 11
+            // Pro / Pro Max kernelcache (`kernelcache.release.iphone12`,
+            // 69369856 bytes) embed the same XNU string, so `detect` selects
+            // one profile for all three boards and they cannot be split into
+            // separate entries: two profiles sharing one fingerprint make
+            // `detect` return nil for both.
+            //
+            // Measured per kernelcache. On the Pro image every applicable
+            // plan resolves with the same record counts the iPhone 11
+            // kernelcache produces (credential-manager via acm-probe against
+            // ios273b1-24C5037i-acm-v1, sep 32, sandbox 46, restore 20,
+            // aks 22, diagnostic 42, valeria 15); the survey total differs by
+            // one record only because the Pro iBEC carries no
+            // pinot-panel-id, which skips ibec-ignore-pinot-failure.
+            //
+            // Validation state: static resolution against clean inputs only.
+            // No device run of any kind has happened on this build - no
+            // restore, no SSHRD, no boot. It resolves; nothing has booted it.
+            id: "ios273b1-24C5037i-n104ap",
+            productVersion: "27.3 beta 1",
+            builds: ["24C5037i"],
+            boards: ["n104ap", "d421ap", "d431ap"],
+            component: "kernelcache.release.iphone12b",
+            embeddedFingerprint: "xnu-13432.60.57~17/RELEASE_ARM64_T8030",
+            resolverVariants: [
+                // Shape-identical to 27.2 release: acm-probe of the 24B119
+                // family matches 24/26 exact with only the two scored entries
+                // ambiguous, and the positional rails hold at the same
+                // deltas. Recorded separately because the raw words differ in
+                // the masked fields. See
+                // KernelCredentialManagerSignatures.release24C5037iV1.
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios273b1-24C5037i-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                KernelTFP0Resolver.variantKey: tfp0Variant,
+            ]
+        ),
+        KernelResolverProfile(
+            // iPad 8, A12 / T8020, iPadOS 26.7.1. A different SoC and XNU
+            // major from every other profile here. The Wi-Fi and Cellular
+            // boards share this kernelcache.
             id: "ios26-23H30-j171aap",
             productVersion: "26.7.1",
             builds: ["23H30"],
@@ -221,20 +333,79 @@ public enum KernelResolverProfileRegistry {
             component: "kernelcache.release.ipad11b",
             embeddedFingerprint: "xnu-12377.162.13.700.38~2/RELEASE_ARM64_T8020",
             resolverVariants: [
+                // T8020 PPL makes its own trust decision; see
+                // KernelPPLTrustCacheResolver.
                 "kernel-ppl-trust-cache": ResolverVariantProfile(
                     signature: "t8020-loaded-trust-cache-v1",
                     payload: "loaded-trust-cache-true-v1"
                 ),
-                // 23H30 has 25 distinct entries in this patch roster. The
-                // previous updateAnalytics locator collides with unlockItem;
-                // no second entry is patched. The workflow profile remains
-                // experimental pending a complete device boot.
+                // 25 entries, not 26. See
+                // KernelCredentialManagerSignatures.release23H30V1.
                 "kernel-credential-manager": ResolverVariantProfile(
                     signature: "ios26-23H30-acm-v1",
                     payload: "acm-return-success-v1"
                 ),
+                // Opt-in: include the code-signing-invalid patches in the
+                // kernel-boot-jit plan so runtime tweak hooks are not killed.
+                // Each resolves to one site on the 23H30 kernelcache. See
+                // KernelCodeSigningResolver.
+                "kernel-codesign-invalid": ResolverVariantProfile(
+                    signature: "t8020-codesign-invalid-v1",
+                    payload: "codesign-invalid-allow-v1"
+                ),
+                "kernel-task-access": ResolverVariantProfile(
+                    signature: "t8020-task-access-v1",
+                    payload: "macf-task-and-conversion-allow-v1"
+                ),
             ],
-            includesValeriaRepair: false
+            // No scoped Sandbox predecessor, so no Valeria cave. Not ported.
+            //
+            // The exception-port enforcement byte is not ported either. Its
+            // resolver was written for 27.x kernels, where the byte is a
+            // __DATA_CONST constant; in xnu-12377 it was a boot-arg tunable,
+            // and the resolver has not been run against this kernel. This
+            // device handles EXC_GUARD SET_EXCEPTION_BEHAVIOR in userland
+            // instead (the excportfix ElleKit tweak), and its exact boot-jit
+            // fixture was measured without the kernel record.
+            omittedResolvers: [KernelValeriaResolver.name, KernelExceptionPortResolver.name]
+        ),
+        KernelResolverProfile(
+            // iPad 8, iPadOS 26.7.2. A new XNU string, so a new profile, even
+            // though it is a point update of the 23H30 kernel: every plan
+            // resolves the same record ids with the same bytes apart from
+            // ADRP/BL/LDR immediates and one moved policy-table pointer, at
+            // offsets shifted by the new layout. The ACM roster reuses the
+            // 23H30 shapes because all 25 still match one distinct function
+            // each; give this build its own variant if one ever has to change.
+            // 23H131 (26.7.3) ships this exact fingerprint as well. Its raw
+            // kernel differs, but all ten checked kernel/iBEC plans preserve
+            // the 23H128 sites and pre-images; keep one fingerprint owner.
+            // See docs/runs/IPAD8_J171AAP_23H128.md and IPAD8_J171AAP_23H131.md.
+            id: "ios26-23H128-j171aap",
+            productVersion: "26.7.2",
+            builds: ["23H128", "23H131"],
+            boards: ["j171aap", "j172aap"],
+            component: "kernelcache.release.ipad11b",
+            embeddedFingerprint: "xnu-12377.162.13.701.45~1/RELEASE_ARM64_T8020",
+            resolverVariants: [
+                "kernel-ppl-trust-cache": ResolverVariantProfile(
+                    signature: "t8020-loaded-trust-cache-v1",
+                    payload: "loaded-trust-cache-true-v1"
+                ),
+                "kernel-credential-manager": ResolverVariantProfile(
+                    signature: "ios26-23H30-acm-v1",
+                    payload: "acm-return-success-v1"
+                ),
+                "kernel-codesign-invalid": ResolverVariantProfile(
+                    signature: "t8020-codesign-invalid-v1",
+                    payload: "codesign-invalid-allow-v1"
+                ),
+                "kernel-task-access": ResolverVariantProfile(
+                    signature: "t8020-task-access-v1",
+                    payload: "macf-task-and-conversion-allow-v1"
+                ),
+            ],
+            omittedResolvers: [KernelValeriaResolver.name, KernelExceptionPortResolver.name]
         ),
     ]
 

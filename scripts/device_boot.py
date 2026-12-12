@@ -8,11 +8,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from boot_artifacts import has_txm, selected_passthrough
-from liter8_workflow import Context, DEFAULT_BOOT_FIRMWARE, WorkflowError, main_guard, run
+from liter8_workflow import Context, WorkflowError, main_guard, run
 
 
 # The order and pauses come from the beta-4 sequence that was reliable on the
@@ -36,20 +37,27 @@ FIRMWARE_SEQUENCE = [
 
 
 def selected_firmware_sequence(
-    components: dict[str, str], mode: str,
-    firmware_components: tuple[str, ...] = DEFAULT_BOOT_FIRMWARE,
-    normal_trust_cache: str = "RestoreTrustCache",
+    components: dict[str, str], mode: str, *, static_trust_cache: bool = False,
+    optional_firmware: frozenset[str] = frozenset()
 ) -> list[tuple[str, str, int]]:
-    """Keep the established upload order for the profile's required firmware."""
+    """Keep the established upload order, omitting firmware the profile calls optional."""
     available = {
-        name for _, name, _ in selected_passthrough(
-            components, mode, firmware_components, normal_trust_cache
-        )
+        name for _, name, _ in
+        selected_passthrough(components, mode, static_trust_cache=static_trust_cache,
+                             optional_firmware=optional_firmware)
     }
-    if has_txm(components, mode, firmware_components):
+    if has_txm(components, mode):
         available.add("TXM.img4")
     # SEP is uploaded separately after DeviceTree.
     return [entry for entry in FIRMWARE_SEQUENCE if entry[0] in available]
+
+
+def firmware_sequence(context: Context, mode: str) -> list[tuple[str, str, int]]:
+    return selected_firmware_sequence(
+        context.components, mode,
+        static_trust_cache=context.normal_boot_static_trust_cache,
+        optional_firmware=context.optional_passthrough_firmware,
+    )
 
 
 def sha256_file(path: Path) -> str:
@@ -95,12 +103,7 @@ def validate_boot_set(context: Context, expected_mode: str) -> Path:
         )
 
     required = ["iBSS.raw", "iBEC.img4", "DeviceTree.img4", "SEP.img4", "Kernelcache.img4"]
-    required += [
-        name for name, _, _ in selected_firmware_sequence(
-            context.components, expected_mode,
-            context.boot_firmware_components, context.normal_trust_cache
-        )
-    ]
+    required += [name for name, _, _ in firmware_sequence(context, expected_mode)]
     if expected_mode == "restore":
         required.append("RestoreRamdisk.img4")
     records = document.get("artifacts", {})
@@ -115,15 +118,20 @@ def validate_boot_set(context: Context, expected_mode: str) -> Path:
 
 
 def send(irecovery: str, root: Path, name: str, command: str) -> None:
-    """Upload an artifact and issue its load command over USB.
-
-    irecovery's exit status reports transport success. iBoot can still reject
-    the image on its console; this function cannot establish image acceptance.
-    """
+    """Upload one artifact, then run its load command."""
     print(f"  {name:<24} uploading", flush=True)
     run([irecovery, "-f", root / name])
     run([irecovery, "-c", command])
-    print(f"  {name:<24} sent; issued {command} (check iBoot console)", flush=True)
+    print(f"  {name:<24} host commands finished", flush=True)
+
+
+def _warn_if_host_tool_failed(returncode: int) -> None:
+    if returncode:
+        print(
+            "warning: host tool reported an error. Device status is unverified.",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def boot() -> None:
@@ -150,11 +158,7 @@ def boot() -> None:
 
     print("[*] stage 1: raw iBSS through the RP2350 transport", flush=True)
     result = subprocess.run([usbliter8ctl, "boot", str(root / "iBSS.raw")])
-    if result.returncode:
-        # usbliter8ctl sends CUSTOM_BOOT and then DFU_ABORT. Once CUSTOM_BOOT
-        # succeeds, the USB handle disappears and that final abort can fail.
-        # iBEC upload below is the definitive transition check.
-        print("  usbliter8ctl returned after the expected USB transition", flush=True)
+    _warn_if_host_tool_failed(result.returncode)
     time.sleep(3)
 
     print("[*] stage 2: iBEC", flush=True)
@@ -163,9 +167,7 @@ def boot() -> None:
 
     print("[*] stage 3: display and firmware", flush=True)
     run([irecovery, "-c", "bgcolor 0 191 255"])
-    for name, command, pause_after in selected_firmware_sequence(
-        context.components, mode, context.boot_firmware_components, context.normal_trust_cache
-    ):
+    for name, command, pause_after in firmware_sequence(context, mode):
         send(irecovery, root, name, command)
         if pause_after:
             time.sleep(pause_after)
@@ -186,9 +188,8 @@ def boot() -> None:
     # a failed boot.
     print("[*] stage 6: bootx", flush=True)
     result = subprocess.run([irecovery, "-c", "bootx"])
-    if result.returncode:
-        print("  recovery USB disconnected during bootx (expected)", flush=True)
-    print(f"[+] {mode} boot chain sent", flush=True)
+    _warn_if_host_tool_failed(result.returncode)
+    print(f"[*] {mode} host commands finished. Device status is unverified.", flush=True)
 
 
 if __name__ == "__main__":

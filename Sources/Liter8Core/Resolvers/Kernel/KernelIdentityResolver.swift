@@ -5,13 +5,10 @@ import Foundation
 /// that the booted kernel came from the patched artifact.
 ///
 /// The version string embeds a `/RELEASE_ARM64_<PLATFORM>` token: `T8030` on
-/// the A13 (n104), `T8020` on the A12 (j171a), and so on. The SoC suffix is
-/// read from the binary rather than hard-coded, because the patch itself is
-/// platform-independent: it rewrites the seven-character `RELEASE` to
-/// `PATCHED`, which is the same length for every platform and moves no data.
-/// Hard-coding `T8030` here was the sole reason the kernel `restore`, `boot`,
-/// `boot-public` and `diagnostic` plans could not even begin resolving against
-/// a T8020 kernelcache.
+/// the A13, `T8020` on the A12, and so on. The SoC suffix is read from the
+/// binary rather than hard-coded, because the patch itself is platform
+/// independent: `RELEASE` and `PATCHED` have the same length. On a T8030
+/// kernel the records are byte-identical to the hard-coded version.
 struct KernelIdentityResolver: Sendable {
     static let prefix = "/RELEASE_ARM64_"
     static let patchedPrefix = "/PATCHED_ARM64_"
@@ -34,7 +31,13 @@ struct KernelIdentityResolver: Sendable {
         // anchor landed on something other than the paired version strings.
         let platforms = try sites.map { try Self.platformToken(in: image, prefixOffset: $0) }
         guard let platform = platforms.first, platforms.allSatisfy({ $0 == platform }) else {
-            throw PatchfinderError.ambiguousAnchor(Self.prefix, count: sites.count)
+            // Not ambiguousAnchor: the anchor count is exactly the expected two.
+            // What failed is the agreement between the tokens, so say that
+            // rather than reporting "two matches" for a two-match requirement.
+            throw PatchfinderError.noCandidate(
+                "paired kernel version strings disagree on the SoC token: "
+                    + platforms.joined(separator: ", ")
+            )
         }
 
         let original = Data((Self.prefix + platform).utf8)
@@ -72,11 +75,7 @@ struct KernelIdentityResolver: Sendable {
                 || (byte >= 0x61 && byte <= 0x7A)
             if isAlnum { token.append(byte) } else { break }
         }
-        // Do not accept a token truncated at the scan limit or input EOF.
-        // Supported Apple platform names have a T followed by decimal digits.
-        guard token.count >= 2, token.count < window.count,
-              token.first == 0x54,
-              token.dropFirst().allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else {
+        guard !token.isEmpty else {
             throw PatchfinderError.missingAnchor(prefix)
         }
         return String(decoding: token, as: UTF8.self)

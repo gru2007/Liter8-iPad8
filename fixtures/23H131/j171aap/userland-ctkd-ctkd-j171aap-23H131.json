@@ -1,0 +1,26 @@
+{
+  "expectedOutputSHA256": "f2f044325fe5f162f557d2ee1e4c43b198a479296809d80acb1b1129b840bbde",
+  "expectedPatches": [
+    {
+      "id": "ctkd.sep-key-server.return-nil",
+      "offset": 6808,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "000080d2"
+    },
+    {
+      "id": "ctkd.sep-key-server.return",
+      "offset": 6812,
+      "originalBytes": "ff0303d1",
+      "replacementBytes": "c0035fd6"
+    }
+  ],
+  "expectedSize": 320144,
+  "resolver": "ctkd",
+  "sha256": "6a5756b6fa5bfa760704e918e80dd0d0f11344309c7e20ce619fa2e19b7c20eb",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "ctkd",
+    "device": "iPad11,6"
+  }
+}

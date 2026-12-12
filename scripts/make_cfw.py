@@ -10,10 +10,12 @@ from liter8_workflow import Context, WorkflowError, main_guard, run
 
 def build() -> None:
     context = Context.load()
-    patch_txm = has_txm(context.components, "restore", context.boot_firmware_components)
+    patch_txm = has_txm(context.components, "restore")
     context.prepare_cfw()
-    # Keep the erase-restore transport payload separate from get-boot/get-rd,
-    # which replace the Ramdisk directory with their own iBSS.raw.
+
+    # iBSS is consumed as a raw payload by usbliter8ctl, rather than from CFW.
+    # Keep it outside Ramdisk: get-rd and get-boot replace that directory
+    # with their own iBSS.raw, which would leave restore-cfw the wrong one.
     print("[*] CFW component 1/6: restore iBSS", flush=True)
     ibss_container = context.backup(context.component("iBSS", in_cfw=True))
     ibss_raw = context.work / "CFW-iBSS.raw"

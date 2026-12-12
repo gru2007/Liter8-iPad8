@@ -250,7 +250,25 @@ enum FirmwareWorkflowRunner {
         print("  iOS/build: \(profile.productVersion) (\(profile.build))")
         print("  device/board: \(profile.productType) / \(profile.deviceClass)")
         fflush(stdout)
+        if workflowEnvironment["LITER8_TFP0"] == "1",
+           !profile.bootPlan.supportsTFP0KernelTaskPort {
+            throw PatchfinderError.invalidFixture(
+                "tfp0 is not supported for firmware profile \(profile.id)"
+            )
+        }
         let sourceRoot = workDirectory.appendingPathComponent(profile.extractedDirectoryName)
+        // A disk-space-constrained boot cache has a genuine BuildManifest and
+        // only its boot components, not a complete restore tree. Its identity
+        // still goes through the exact profile check above, but it must never
+        // become the source of a partial CFW or a provisioning operation.
+        if FileManager.default.fileExists(
+            atPath: sourceRoot.appendingPathComponent(".component-cache.json").path
+        ), !["get-boot", "get-rd", "boot", "boot-rd", "tweaks"].contains(action) {
+            throw PatchfinderError.invalidFixture(
+                "boot component cache supports only get-boot, get-rd, boot, boot-rd and tweaks; "
+                    + "prepare a complete IPSW in a separate work directory for \(action)"
+            )
+        }
         let context = try FirmwareWorkflowContext.load(
             profile: profile,
             sourceRoot: sourceRoot
@@ -275,6 +293,9 @@ enum FirmwareWorkflowRunner {
             selectedEnvironment["LITER8_SETUP_METHODS"] = String(
                 profile.setupControllerMethodCount
             )
+            // Always written, as 0 or 1, so an inherited value cannot decide
+            // whether CommCenter is patched.
+            selectedEnvironment["LITER8_HAS_BASEBAND"] = profile.hasBaseband ? "1" : "0"
         }
         if profile.validationState == .experimental {
             selectedEnvironment["LITER8_EXPERIMENTAL_WORKFLOW"] = "1"

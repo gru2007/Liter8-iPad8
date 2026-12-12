@@ -1,0 +1,26 @@
+{
+  "expectedOutputSHA256": "c798356d6104a171dd3bfbe800d08ff5439ff0d5568f6892650bd6220d72504b",
+  "expectedPatches": [
+    {
+      "id": "kernel.amfi.developer-mode.decision.direct",
+      "offset": 27064728,
+      "originalBytes": "ac1a5694",
+      "replacementBytes": "aa1a5694"
+    },
+    {
+      "id": "kernel.amfi.developer-mode.decision.acm",
+      "offset": 27065012,
+      "originalBytes": "99010094",
+      "replacementBytes": "7c010094"
+    }
+  ],
+  "expectedSize": 59064320,
+  "resolver": "kernel-amfi-developer-mode",
+  "sha256": "6ac00d96b20c98c1b00dc3c35b7e71c5288aaa7e70f8240a867c1f04a8af44aa",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "kernelcache",
+    "device": "iPad11,6"
+  }
+}

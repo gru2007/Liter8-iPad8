@@ -14,6 +14,7 @@ from liter8_workflow import Context, WorkflowError, main_guard, run
 
 BOOTSTRAP_SHA256 = "8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb"
 SSHRD_PAYLOAD_SHA256 = "ddfa230acd2789c7e61ddb0d2ec3df9a6c741f2ddcab58fc1a826d278be1d74d"
+OSLOG_SHA256 = "b15e0091dbf9d4276a2159d1f8f912425411c0b1516e8f0df873364ce909bbeb"
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -57,6 +58,16 @@ def prepare_runtime(context: Context) -> Path:
     runtime_payload.unlink(missing_ok=True)
     runtime_payload.symlink_to(ssh_payload)
 
+    # The unified-log reader, beside the scripts that deploy it. It is a
+    # device binary, so it must never be resolved from the mutable work
+    # directory: the symlink points into the immutable resource directory.
+    oslog_helper = context.resources / "payloads/oslog"
+    if not oslog_helper.is_file() or sha256_file(oslog_helper) != OSLOG_SHA256:
+        raise WorkflowError("bundled oslog helper failed its SHA-256 check")
+    runtime_oslog = workflow / "oslog"
+    runtime_oslog.unlink(missing_ok=True)
+    runtime_oslog.symlink_to(oslog_helper)
+
     # Homebrew exposes GNU timeout as gtimeout on macOS. Give the proven shell
     # script the name it expects without modifying the host installation.
     timeout_link = tools / "timeout"
@@ -69,11 +80,17 @@ def prepare_runtime(context: Context) -> Path:
     return workflow
 
 
-def execute(script: Path, *, check_only: bool, environment: dict[str, str]) -> None:
-    arguments: list[object] = [script]
+def execute(
+    script: Path,
+    *,
+    check_only: bool,
+    environment: dict[str, str],
+    arguments: list[str] | None = None,
+) -> None:
+    command: list[object] = [script, *(arguments or [])]
     if check_only:
-        arguments.append("--check")
-    run(arguments, environment=environment)
+        command.append("--check")
+    run(command, environment=environment)
 
 
 def prepared_rootfs(context: Context, environment: dict[str, str]) -> Path:
@@ -115,7 +132,9 @@ def prepared_rootfs(context: Context, environment: dict[str, str]) -> Path:
 def provision() -> None:
     context = Context.load()
     action = os.environ.get("LITER8_FW_ACTION")
-    if action not in {"bootstrap", "provision", "finalize", "setup-shell"}:
+    if action not in {
+        "bootstrap", "provision", "finalize", "setup-shell", "setup-debugger", "tweaks",
+    }:
         raise WorkflowError(f"unexpected provisioning action: {action}")
     workflow = prepare_runtime(context)
     check_only = os.environ.get("LITER8_CHECK_ONLY") == "1"
@@ -131,8 +150,30 @@ def provision() -> None:
         execute(workflow / "setup_shell.sh", check_only=check_only, environment=environment)
         return
 
+    # Optional, and kept out of finalize: it installs a 53 MB debugger that
+    # nothing in the boot or bootstrap path needs. The payloads come from
+    # fetch_payloads.sh on the Mac, so the device needs no network.
+    if action == "setup-debugger":
+        execute(
+            workflow / "fetch_payloads.sh",
+            check_only=False,
+            environment=environment,
+            arguments=["debugserver", "trollstore"],
+        )
+        execute(workflow / "setup_debugger.sh", check_only=check_only, environment=environment)
+        return
+
     if action == "finalize":
         execute(workflow / "finalize.sh", check_only=check_only, environment=environment)
+        return
+
+    # Per boot, after the UI is up: every tweaks.list fix is re-synced, enabled
+    # for this boot session and its daemons restarted. See liter8_tweaks.py.
+    if action == "tweaks":
+        arguments: list[object] = [workflow / "liter8_tweaks.py", "activate"]
+        if check_only:
+            arguments.append("--check")
+        run(arguments, environment=environment)
         return
 
     # Swift owns firmware selection and exports this value from the exact

@@ -1,0 +1,20 @@
+{
+  "expectedOutputSHA256": "38227c2e8af80281a3e424053a25af3a45444e3f4c6a8d9d0dc5ef6ad5745e89",
+  "expectedPatches": [
+    {
+      "id": "kernel.ppl.loaded-trust-cache-result",
+      "offset": 52779620,
+      "originalBytes": "e0179f1a",
+      "replacementBytes": "20008052"
+    }
+  ],
+  "expectedSize": 59064320,
+  "resolver": "kernel-ppl-trust-cache",
+  "sha256": "6ac00d96b20c98c1b00dc3c35b7e71c5288aaa7e70f8240a867c1f04a8af44aa",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "kernelcache",
+    "device": "iPad11,6"
+  }
+}

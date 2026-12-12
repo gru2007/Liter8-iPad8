@@ -1,0 +1,140 @@
+{
+  "expectedOutputSHA256": "e7d13b8d768279d7f02d6e40deaf9976882d6fb82fa2dff43d3d5a18fd318d8a",
+  "expectedPatches": [
+    {
+      "id": "kernel.identity.0",
+      "offset": 256351,
+      "originalBytes": "2f52454c454153455f41524d36345f5438303230",
+      "replacementBytes": "2f504154434845445f41524d36345f5438303230"
+    },
+    {
+      "id": "kernel.identity.1",
+      "offset": 256462,
+      "originalBytes": "2f52454c454153455f41524d36345f5438303230",
+      "replacementBytes": "2f504154434845445f41524d36345f5438303230"
+    },
+    {
+      "id": "kernel.panic.root-snapshot",
+      "offset": 42594752,
+      "originalBytes": "28062837",
+      "replacementBytes": "1f2003d5"
+    },
+    {
+      "id": "kernel.panic.seal-broken",
+      "offset": 42005292,
+      "originalBytes": "60017037",
+      "replacementBytes": "1f2003d5"
+    },
+    {
+      "id": "kernel.panic.rootvp-authentication",
+      "offset": 49072524,
+      "originalBytes": "e0120035",
+      "replacementBytes": "1f2003d5"
+    },
+    {
+      "id": "kernel.panic.unencrypted-data-volume",
+      "offset": 42599816,
+      "originalBytes": "a8000037",
+      "replacementBytes": "1f2003d5"
+    },
+    {
+      "id": "kernel.amfi.trust-cache.0",
+      "offset": 27053796,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "5f2403d5"
+    },
+    {
+      "id": "kernel.amfi.trust-cache.1",
+      "offset": 27053800,
+      "originalBytes": "ffc300d1",
+      "replacementBytes": "200080d2"
+    },
+    {
+      "id": "kernel.amfi.trust-cache.2",
+      "offset": 27053804,
+      "originalBytes": "f44f01a9",
+      "replacementBytes": "420000b4"
+    },
+    {
+      "id": "kernel.amfi.trust-cache.3",
+      "offset": 27053808,
+      "originalBytes": "fd7b02a9",
+      "replacementBytes": "400000f9"
+    },
+    {
+      "id": "kernel.amfi.trust-cache.4",
+      "offset": 27053812,
+      "originalBytes": "fd830091",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.amfi.launch-constraints.result",
+      "offset": 27073080,
+      "originalBytes": "7f2303d5",
+      "replacementBytes": "00008052"
+    },
+    {
+      "id": "kernel.amfi.launch-constraints.return",
+      "offset": 27073084,
+      "originalBytes": "ff0306d1",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.debugger.result",
+      "offset": 52438924,
+      "originalBytes": "08c7fe90",
+      "replacementBytes": "200080d2"
+    },
+    {
+      "id": "kernel.debugger.return",
+      "offset": 52438928,
+      "originalBytes": "e00000b4",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.amfi.developer-mode.result",
+      "offset": 49636432,
+      "originalBytes": "a8d9fef0",
+      "replacementBytes": "20008052"
+    },
+    {
+      "id": "kernel.amfi.developer-mode.return",
+      "offset": 49636436,
+      "originalBytes": "08a946f9",
+      "replacementBytes": "c0035fd6"
+    },
+    {
+      "id": "kernel.amfi.post-validation.compare",
+      "offset": 27103676,
+      "originalBytes": "1f080071",
+      "replacementBytes": "1f00006b"
+    },
+    {
+      "id": "kernel.amfi.dyld-policy.0",
+      "offset": 27106336,
+      "originalBytes": "0cf25594",
+      "replacementBytes": "20008052"
+    },
+    {
+      "id": "kernel.amfi.dyld-policy.1",
+      "offset": 27106348,
+      "originalBytes": "e5deff97",
+      "replacementBytes": "20008052"
+    },
+    {
+      "id": "kernel.ppl.loaded-trust-cache-result",
+      "offset": 52779620,
+      "originalBytes": "e0179f1a",
+      "replacementBytes": "20008052"
+    }
+  ],
+  "expectedSize": 59064320,
+  "resolver": "kernel-restore",
+  "sha256": "6ac00d96b20c98c1b00dc3c35b7e71c5288aaa7e70f8240a867c1f04a8af44aa",
+  "target": {
+    "board": "j171aap",
+    "build": "23H131",
+    "component": "kernelcache",
+    "device": "iPad11,6"
+  }
+}

@@ -52,9 +52,15 @@ public struct MobileActivationDResolver: Sendable {
             // The selector also appears in a forwarding/protocol method on
             // this binary. Only MobileActivationDaemon's implementation owns
             // the data-migration gate and fallback state-load shape.
+            // A method outside every executable range is not this method, so it
+            // is simply not a candidate rather than an error here.
+            guard let executable = metadata.layout.executableFileRanges.first(
+                where: { $0.contains(method.implementationOffset) }
+            ) else { continue }
             if try findStateLoadCandidates(
                 in: metadata.image,
-                methodOffset: method.implementationOffset
+                methodOffset: method.implementationOffset,
+                within: executable
             ).count == 1 {
                 matches.append(method)
             }
@@ -108,9 +114,17 @@ public struct MobileActivationDResolver: Sendable {
         method: ObjCMethod
     ) throws -> [PatchRecord] {
         let activatedObject = try findConstantString("Activated", metadata: metadata)
+        guard let executable = metadata.layout.executableFileRanges.first(
+            where: { $0.contains(method.implementationOffset) }
+        ) else {
+            throw PatchfinderError.noCandidate(
+                "\(Self.name).activation-state: the method is outside every executable range"
+            )
+        }
         let candidates = try findStateLoadCandidates(
             in: image,
-            methodOffset: method.implementationOffset
+            methodOffset: method.implementationOffset,
+            within: executable
         )
         guard let candidate = candidates.only else {
             if candidates.isEmpty { throw PatchfinderError.noCandidate("\(Self.name).activation-state") }
@@ -272,12 +286,27 @@ public struct MobileActivationDResolver: Sendable {
         ]
     }
 
-    private func findStateLoadCandidates(
+    /// Internal rather than private so the bounds behaviour can be tested on a
+    /// plain buffer. The public entry point needs a Mach-O carrying the real
+    /// Objective-C method, which no synthetic input can reasonably provide, and
+    /// the fixture binaries that do are private and skip when absent.
+    /// `within` is the executable range holding the method, and the scan window
+    /// stops at its end rather than at the end of the image.
+    ///
+    /// Bounding by the image meant a migration TBZ whose target drifted into an
+    /// adjacent mapped non-executable section, still inside the 0x300-byte
+    /// window, was matched against fourteen instruction-shaped data words. The
+    /// dictionary fallback would then replace the gate with a branch into that
+    /// data and rewrite three of its words, which is a corrupt
+    /// mobileactivationd emitted with no sign anything was wrong. Same defect
+    /// the vm_map_protect follow-up had, in the resolver next door.
+    func findStateLoadCandidates(
         in image: BinaryImage,
-        methodOffset: UInt64
+        methodOffset: UInt64,
+        within executable: Range<UInt64>
     ) throws -> [StateLoadCandidate] {
         var matches: [StateLoadCandidate] = []
-        let end = min(UInt64(image.count), methodOffset + 0x300)
+        let end = min(executable.upperBound, methodOffset + 0x300)
         var gate = methodOffset
         while gate + 4 <= end {
             let branch = try image.readUInt32(at: gate)
@@ -299,9 +328,33 @@ public struct MobileActivationDResolver: Sendable {
                 }
             }
 
+            // `!foundLegacy` is a precedence rule, not a shortcut, and removing
+            // it stops this resolver working on every supported build.
+            //
+            // Measured on 24A435, 24A437, 24B5084k and the userland reference,
+            // all four of which take the legacy shape: at the one TBZ gate in
+            // the real method, gate+0x60 matches the legacy ADRP/ADD/LDR *and*
+            // the TBZ target matches all fourteen instructions of the dictionary
+            // fallback. Both shapes are present in the same code, so scanning
+            // both and rejecting the overlap yields two candidates at one gate,
+            // `uniqueActivationStateMethod` then finds no method with exactly
+            // one, and the whole resolve fails with noCandidate. Checked by
+            // doing it: all four binaries stopped resolving.
+            //
+            // The legacy patch set is the device-validated one on 24A437. It
+            // NOPs the gate so control falls through to the load at +0x60 and
+            // rewrites that load, which is a coherent transform rather than an
+            // accident of ordering. See the precedence test in
+            // MobileActivationDResolverTests.
             if !foundLegacy,
                let fallback = ARM64.testBranchTarget(instruction: branch, at: gate),
-               fallback >= methodOffset, fallback + 0x38 <= end,
+               // Subtract rather than add, for the same reason as the iBEC leaf
+               // branch. testBranchTarget returns the bit pattern of a signed
+               // result, so a branch resolving below zero wraps to just under
+               // UInt64.max, clears `>= methodOffset`, and `fallback + 0x38`
+               // then overflows and traps instead of failing the match. Both
+               // subtractions here are ordered so neither can underflow.
+               fallback >= methodOffset, fallback <= end, end - fallback >= 0x38,
                try image.readUInt32(at: fallback) & 0x9F00_001F == 0x9000_0008,
                try image.readUInt32(at: fallback + 4) & 0xFFC0_03FF == 0x9100_0108,
                try image.readUInt32(at: fallback + 8) == 0xF940_0108,
@@ -367,7 +420,9 @@ public struct MobileActivationDResolver: Sendable {
     }
 }
 
-private struct StateLoadCandidate {
+/// Internal, not private, only so findStateLoadCandidates can be called from a
+/// test. Nothing outside this file constructs or inspects one.
+struct StateLoadCandidate {
     enum Kind { case legacy, dictionaryFallback }
     let gate: UInt64
     let load: UInt64

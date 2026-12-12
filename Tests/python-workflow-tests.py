@@ -3,39 +3,56 @@
 
 import copy
 import json
+import re
 import hashlib
 import io
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import urllib.request
 from urllib.parse import quote_from_bytes
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from liter8_workflow import Context, DEFAULT_BOOT_FIRMWARE, WorkflowError, run  # noqa: E402
+import liter8_workflow  # noqa: E402
+from liter8_workflow import Context, WorkflowError, run, runnable_tool  # noqa: E402
 import measure_guards  # noqa: E402
+import boot_artifacts  # noqa: E402
 from boot_artifacts import (  # noqa: E402
     PASSTHROUGH_IMG4,
     has_txm,
+    normal_boot_plans,
     publish_directory,
     ticket_from_environment,
     write_boot_manifest,
+    verify_task_access_records,
 )
 from device_boot import (  # noqa: E402
     boot as boot_device,
     selected_firmware_sequence,
     validate_boot_set,
 )
+# What the j171aap profile will declare: A12/PPL, no SPTM and so no PMP or WCH.
+J171AAP_OPTIONAL = frozenset({"Ap,SecurePageTableMonitor", "PMP", "WCHFirmwareUpdater"})
+
+from device_boot import (  # noqa: E402
+    _warn_if_host_tool_failed,
+    boot as boot_device,
+    selected_firmware_sequence,
+    validate_boot_set,
+)
 from device_provision import (  # noqa: E402
     BOOTSTRAP_SHA256,
+    OSLOG_SHA256,
     SSHRD_PAYLOAD_SHA256,
     prepared_rootfs,
     prepare_runtime,
@@ -43,7 +60,7 @@ from device_provision import (  # noqa: E402
 import sshrd  # noqa: E402
 from sshrd import REVIEWED_PAYLOAD_SHA256, build_sshrd, sha256_file  # noqa: E402
 from restore_cfw import managed_tss_proxy, restore_log_path, stage  # noqa: E402
-from tss_proxy import TSSProxyHandler, TSSProxyServer, inject_euicc  # noqa: E402
+from tss_proxy import inject_euicc  # noqa: E402
 from apticket import (  # noqa: E402
     capture_from_debug_log,
     ticket_from_tss_response,
@@ -62,6 +79,7 @@ from userland_fixups import (  # noqa: E402
     signing_identifier,
 )
 from patch_setup import discover_targets  # noqa: E402
+from apfs_role import volume_for_role  # noqa: E402
 from patch_watchdogd_job import (  # noqa: E402
     CACHE_KEY as WATCHDOGD_CACHE_KEY,
     EXPECTED_MACH_SERVICES,
@@ -81,6 +99,42 @@ from add_ddi_services import (  # noqa: E402
     remove_job as remove_ddi_job,
     validate_document as validate_ddi_document,
 )
+
+
+def default_step_set(source: str, pattern: str) -> set[str]:
+    """Return the components a shell script runs when given no arguments.
+
+    These sets used to be asserted as a pinned substring of the assignment, so
+    inserting any unrelated step in the middle failed a test about a different
+    component entirely. Membership is what the tests actually mean.
+    """
+    match = re.search(pattern, source, re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"no default step assignment matching {pattern}")
+    return set(match.group(1).split())
+
+
+class APFSRoleTests(unittest.TestCase):
+    def test_preboot_is_selected_by_role_instead_of_partition_number(self):
+        registry = '''+-o Preboot@5 <class AppleAPFSVolume, id 1>
+          "Role" = ("Preboot")
+          "BSD Name" = "disk1s5"
+        +-o Update@6 <class AppleAPFSVolume, id 2>
+          "Role" = ("Update")
+          "BSD Name" = "disk1s6"
+        '''
+        self.assertEqual(volume_for_role(registry, "Preboot"), "/dev/disk1s5")
+        colored = registry.replace('"Role"', '\x1b[0;31m"Role"')
+        self.assertEqual(volume_for_role(colored, "Preboot"), "/dev/disk1s5")
+
+    def test_missing_ambiguous_or_unsafe_role_is_rejected(self):
+        volume = '''+-o Preboot@5 <class AppleAPFSVolume, id 1>
+          "Role" = ("Preboot")
+          "BSD Name" = "disk1s5"
+        '''
+        for registry in ("", volume + volume, volume.replace("disk1s5", "disk1s5;reboot")):
+            with self.assertRaises(ValueError):
+                volume_for_role(registry, "Preboot")
 
 
 class DeveloperDiskImageJobTests(unittest.TestCase):
@@ -131,6 +185,17 @@ class DeveloperDiskImageJobTests(unittest.TestCase):
         document["LaunchDaemons"]["/tmp/unreviewed.plist"] = {"Label": "unreviewed"}
         with self.assertRaisesRegex(DDIJobShapeError, "expected 1"):
             validate_ddi_document(document, expected_pristine=1)
+
+    def test_boot_helper_is_built_installed_verified_and_run(self):
+        builder = (DEVICE / "fetch_payloads.sh").read_text()
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        jbboot = (DEVICE / "boot/jbboot.sh").read_text()
+        self.assertIn("cd boothelper", builder)
+        self.assertIn("put boothelper/l8boot /mnt1/usr/local/bin/l8boot.usbl8r-new", provisioner)
+        self.assertIn("l8boot readback hash mismatch", provisioner)
+        self.assertIn('note "l8boot System"', provisioner)
+        # The job execs pfwatch and never returns, so l8boot has to come first.
+        self.assertLess(jbboot.index('"$L8BOOT" >>'), jbboot.index('exec "$PFWATCH"'))
 
     def test_cache_build_and_device_verification_require_the_job(self):
         builder = (DEVICE / "fetch_payloads.sh").read_text()
@@ -218,33 +283,22 @@ class WatchdogdJobPatchTests(unittest.TestCase):
         with self.assertRaisesRegex(JobShapeError, "ProgramArguments"):
             apply_mitigation(document)
 
-from apfs_role import volume_for_role  # noqa: E402
 
+class HostStatusTests(unittest.TestCase):
+    def test_nonzero_status_warns_that_device_status_is_unverified(self):
+        for returncode in (23, -15):
+            with self.subTest(returncode=returncode):
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    _warn_if_host_tool_failed(returncode)
+                self.assertIn("reported an error", errors.getvalue())
+                self.assertIn("Device status is unverified", errors.getvalue())
 
-IPAD_BOOT_FIRMWARE = tuple(name for name in DEFAULT_BOOT_FIRMWARE
-                           if name not in {"Ap,SecurePageTableMonitor", "PMP", "WCHFirmwareUpdater"})
-
-
-class APFSRoleTests(unittest.TestCase):
-    def test_preboot_is_selected_by_role_instead_of_partition_number(self):
-        registry = '''+-o Preboot@5 <class AppleAPFSVolume, id 1>
-          "Role" = ("Preboot")
-          "BSD Name" = "disk1s5"
-        +-o Update@6 <class AppleAPFSVolume, id 2>
-          "Role" = ("Update")
-          "BSD Name" = "disk1s6"
-        '''
-        self.assertEqual(volume_for_role(registry, 'Preboot'), '/dev/disk1s5')
-        self.assertEqual(volume_for_role(registry.replace('"Role"', '\x1b[0;31m"Role"'), 'Preboot'), '/dev/disk1s5')
-
-    def test_missing_or_ambiguous_role_is_rejected(self):
-        volume = '''+-o Preboot@5 <class AppleAPFSVolume, id 1>
-          "Role" = ("Preboot")
-          "BSD Name" = "disk1s5"
-        '''
-        for registry in ('', volume + volume, volume.replace('disk1s5', 'disk1s5;reboot')):
-            with self.assertRaises(ValueError):
-                volume_for_role(registry, 'Preboot')
+    def test_zero_status_does_not_warn(self):
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            _warn_if_host_tool_failed(0)
+        self.assertEqual(errors.getvalue(), "")
 
 
 class ContextTests(unittest.TestCase):
@@ -261,15 +315,17 @@ class ContextTests(unittest.TestCase):
         self.liter8.touch()
         self.context_file = self.work / "context.json"
         self.context_file.write_text(json.dumps({
-            "schema": 3,
+            "schema": 2,
             "profileID": "fixture-profile",
             "sourceRoot": str(self.source),
             "components": {"iBSS": "Firmware/dfu/iBSS.im4p"},
             "bootPlan": {
-                "firmwareComponents": list(DEFAULT_BOOT_FIRMWARE),
-                "normalTrustCache": "RestoreTrustCache",
                 "normalIBSSAdditionalPlans": ["ibss-skip-display-init"],
                 "restoreIBSSAdditionalPlans": ["ibss-skip-display-init"],
+                "normalIBECAdditionalPlans": ["ibec-allow-duplicate-trust-cache"],
+                "preservesIM4PCompression": False,
+                "normalBootUsesStaticTrustCache": False,
+                "optionalPassthroughFirmware": [],
             },
         }))
         self.environment = {
@@ -299,6 +355,10 @@ class ContextTests(unittest.TestCase):
                 context.restore_ibss_additional_plans,
                 ("ibss-skip-display-init",),
             )
+            self.assertEqual(
+                context.normal_ibec_additional_plans,
+                ("ibec-allow-duplicate-trust-cache",),
+            )
         finally:
             os.chdir(previous)
 
@@ -315,6 +375,80 @@ class ContextTests(unittest.TestCase):
         finally:
             os.chdir(previous)
 
+    def test_rejects_boot_plan_without_compression_policy(self):
+        document = json.loads(self.context_file.read_text())
+        del document["bootPlan"]["preservesIM4PCompression"]
+        self.context_file.write_text(json.dumps(document))
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            with patch.dict(os.environ, self.environment, clear=True):
+                with self.assertRaisesRegex(WorkflowError, "no IM4P compression policy"):
+                    Context.load()
+        finally:
+            os.chdir(previous)
+
+    def test_compression_policy_reaches_apply_and_repack(self):
+        document = json.loads(self.context_file.read_text())
+        document["bootPlan"]["preservesIM4PCompression"] = True
+        self.context_file.write_text(json.dumps(document))
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            with patch.dict(os.environ, self.environment, clear=True):
+                context = Context.load()
+            self.assertTrue(context.preserve_im4p_compression)
+            target = self.work / "kernel.im4p"
+            target.write_bytes(b"pristine")
+            commands = []
+
+            def fake_run(command, **_):
+                commands.append([str(part) for part in command])
+                if command[1] == "apply":
+                    Path(command[5]).write_bytes(b"patched")
+
+            with (
+                patch("liter8_workflow.run", side_effect=fake_run),
+                patch.object(Context, "record_hash"),
+            ):
+                context.apply("kernel", "restore", target, record_name="kernel",
+                              capture_records=False)
+                context.repack_im4p(target, self.work / "raw", self.work / "out.im4p")
+            self.assertEqual([command[-1] for command in commands],
+                             ["--preserve-compression"] * 2)
+        finally:
+            os.chdir(previous)
+
+    def test_rejects_a_missing_or_unknown_ibec_plan_list(self):
+        """The iBEC list is required context and fails closed like the iBSS one.
+
+        An iBSS plan named in the iBEC list is refused too: the two lists are
+        applied to different stages and must not be interchangeable.
+        """
+        cases = [
+            (None, "invalid normal iBEC plan list"),
+            ("ibec-allow-duplicate-trust-cache", "invalid normal iBEC plan list"),
+            (["ibss-skip-display-init"], "unsupported normal iBEC plans"),
+            (["ibec-allow-duplicate-trust-cache"] * 2, "repeats a normal iBEC plan"),
+        ]
+        original = self.context_file.read_text()
+        previous = Path.cwd()
+        try:
+            os.chdir(self.work)
+            for value, message in cases:
+                document = json.loads(original)
+                if value is None:
+                    del document["bootPlan"]["normalIBECAdditionalPlans"]
+                else:
+                    document["bootPlan"]["normalIBECAdditionalPlans"] = value
+                self.context_file.write_text(json.dumps(document))
+                with self.subTest(value=value), patch.dict(os.environ, self.environment, clear=True):
+                    with self.assertRaisesRegex(WorkflowError, message):
+                        Context.load()
+        finally:
+            self.context_file.write_text(original)
+            os.chdir(previous)
+
     def test_rejects_unknown_hardware_boot_plan(self):
         document = json.loads(self.context_file.read_text())
         document["bootPlan"]["normalIBSSAdditionalPlans"] = ["unknown-board-patch"]
@@ -327,24 +461,6 @@ class ContextTests(unittest.TestCase):
                     Context.load()
         finally:
             os.chdir(previous)
-
-    def test_rejects_stale_or_malformed_boot_firmware_policy(self):
-        original = json.loads(self.context_file.read_text())
-        invalid = [None, [], ["RestoreLogo", "SEP", "unknown"],
-                   ["RestoreLogo", "SEP", "SEP"], ["RestoreLogo", 1]]
-        for value in invalid:
-            document = copy.deepcopy(original)
-            document["bootPlan"]["firmwareComponents"] = value
-            self.context_file.write_text(json.dumps(document))
-            with self.subTest(value=value), patch.dict(os.environ, self.environment, clear=True):
-                with self.assertRaises(WorkflowError):
-                    Context.load()
-        document = copy.deepcopy(original)
-        document["schema"] = 2
-        self.context_file.write_text(json.dumps(document))
-        with patch.dict(os.environ, self.environment, clear=True):
-            with self.assertRaisesRegex(WorkflowError, "unsupported Liter8 context schema"):
-                Context.load()
 
     def test_rejects_context_path_that_escapes_firmware_tree(self):
         document = json.loads(self.context_file.read_text())
@@ -381,7 +497,6 @@ class ContextTests(unittest.TestCase):
         finally:
             os.chdir(previous)
 
-    @unittest.skipUnless(sys.platform == "darwin", "requires macOS APFS clone support")
     def test_cfw_uses_an_atomic_writable_clone(self):
         """A CFW tree must not require a second physical 10-GB copy."""
         source_file = self.source / "large-firmware-image"
@@ -669,12 +784,6 @@ class ContextTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
-    def test_loopback_tss_startup_does_not_depend_on_reverse_dns(self):
-        with patch("socket.getfqdn", side_effect=AssertionError("unexpected DNS lookup")):
-            with TSSProxyServer(("127.0.0.1", 0), TSSProxyHandler) as server:
-                self.assertEqual(server.server_name, "127.0.0.1")
-                self.assertGreater(server.server_port, 0)
-
     def test_restore_log_paths_are_durable_and_stage_output_is_visible(self):
         context = Context(
             profile_id="fixture-profile",
@@ -781,6 +890,134 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(payload.is_file())
         self.assertEqual(sha256_file(payload), REVIEWED_PAYLOAD_SHA256)
 
+    def test_sshrd_writable_mount_enforces_payload_ownership(self):
+        result = subprocess.CompletedProcess([], 0, stdout="/dev/disk9 /Volumes/Ramdisk\n")
+        with patch("sshrd.hdiutil", return_value=result) as invoke, \
+                patch("sshrd.os.statvfs") as filesystem:
+            filesystem.return_value.f_flag = 0
+            self.assertEqual(sshrd.attach(self.work / "rd.dmg", readonly=False),
+                             ("/dev/disk9", Path("/Volumes/Ramdisk")))
+        arguments = invoke.call_args.args[0]
+        self.assertEqual(arguments[arguments.index("-owners") + 1], "on")
+        self.assertNotIn("-readonly", arguments)
+
+    def test_sshrd_source_mount_remains_readonly(self):
+        result = subprocess.CompletedProcess([], 0, stdout="/dev/disk9 /Volumes/Ramdisk\n")
+        with patch("sshrd.hdiutil", return_value=result) as invoke:
+            sshrd.attach(self.work / "source.dmg", readonly=True)
+        arguments = invoke.call_args.args[0]
+        self.assertIn("-readonly", arguments)
+        self.assertEqual(arguments[arguments.index("-owners") + 1], "off")
+
+    def test_sshrd_detaches_unexpected_readonly_staging_mount(self):
+        result = subprocess.CompletedProcess([], 0, stdout="/dev/disk9 /Volumes/Ramdisk\n")
+        with patch("sshrd.hdiutil", return_value=result), \
+                patch("sshrd.os.statvfs") as filesystem, patch("sshrd.detach") as detach:
+            filesystem.return_value.f_flag = os.ST_RDONLY
+            with self.assertRaisesRegex(WorkflowError, "mounted read-only"):
+                sshrd.attach(self.work / "rd.dmg", readonly=False)
+        detach.assert_called_once_with("/dev/disk9")
+
+    @staticmethod
+    def _tool_directory(parent: Path, name: str, body: bytes) -> Path:
+        """Create one PATH directory holding a single executable."""
+        parent.mkdir()
+        tool = parent / name
+        tool.write_bytes(body)
+        tool.chmod(0o755)
+        return tool
+
+    # A fat header advertising zero architecture slices. Every host rejects it
+    # with the same "Bad CPU type in executable" that the x86_64 tools/gtar
+    # produces on an Apple Silicon host without Rosetta, so the test does not
+    # depend on the architecture it runs on.
+    UNRUNNABLE = b"\xca\xfe\xba\xbe\x00\x00\x00\x00"
+
+    def test_runnable_tool_skips_a_binary_this_host_cannot_execute(self):
+        """tools/ comes first on PATH, so the first name match can be unrunnable."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundled = self._tool_directory(root / "tools", "gtar", self.UNRUNNABLE)
+            installed = self._tool_directory(
+                root / "homebrew", "gtar", b"#!/bin/sh\nexit 0\n"
+            )
+            path = os.pathsep.join([str(bundled.parent), str(installed.parent)])
+
+            with patch.dict(os.environ, {"PATH": path}, clear=False):
+                self.assertEqual(runnable_tool("gtar"), str(installed))
+                # shutil.which is what picked the unrunnable copy before.
+                self.assertEqual(shutil.which("gtar", path=path), str(bundled))
+
+    def test_runnable_tool_accepts_a_nonzero_exit_and_honors_name_order(self):
+        """Only the spawn is judged, and an operator's own ldid outranks the bundled one.
+
+        ldid answers --version and exits 0, but 7zz exits 7 and other tools
+        fail without real arguments, so a nonzero status must not disqualify a
+        binary that clearly ran.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundled = self._tool_directory(
+                root / "tools", "ldid_macosx_arm64", b"#!/bin/sh\nexit 0\n"
+            )
+            installed = self._tool_directory(
+                root / "homebrew", "ldid", b"#!/bin/sh\nexit 1\n"
+            )
+            # Bundled directory first, exactly as the workflow orders PATH.
+            path = os.pathsep.join([str(bundled.parent), str(installed.parent)])
+
+            with patch.dict(os.environ, {"PATH": path}, clear=False):
+                self.assertEqual(
+                    runnable_tool("ldid", "ldid_macosx_arm64"), str(installed)
+                )
+
+    def test_runnable_tool_falls_back_to_the_homebrew_prefixes(self):
+        """An inherited PATH may carry neither prefix, and Preflight searches both.
+
+        Without this the two resolvers disagree: `liter8 preflight` reports the
+        Homebrew gtar as runnable while the helper finds only the unrunnable
+        bundled copy and fails before any image work.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundled = self._tool_directory(root / "tools", "gtar", self.UNRUNNABLE)
+            installed = self._tool_directory(
+                root / "homebrew", "gtar", b"#!/bin/sh\nexit 0\n"
+            )
+
+            with (
+                patch.dict(os.environ, {"PATH": str(bundled.parent)}, clear=False),
+                patch.object(
+                    liter8_workflow,
+                    "HOMEBREW_BINARY_DIRECTORIES",
+                    (str(installed.parent),),
+                ),
+            ):
+                self.assertEqual(runnable_tool("gtar"), str(installed))
+
+    def test_runnable_tool_reports_nothing_when_no_candidate_executes(self):
+        """A host with no usable copy must fail before any image work starts.
+
+        Both search regions hold an unrunnable copy, so this also proves the
+        Homebrew fallback is rejected on its own merits rather than skipped.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            on_path = self._tool_directory(root / "tools", "gtar", self.UNRUNNABLE)
+            fallback = self._tool_directory(
+                root / "homebrew", "gtar", self.UNRUNNABLE
+            )
+
+            with (
+                patch.dict(os.environ, {"PATH": str(on_path.parent)}, clear=False),
+                patch.object(
+                    liter8_workflow,
+                    "HOMEBREW_BINARY_DIRECTORIES",
+                    (str(fallback.parent),),
+                ),
+            ):
+                self.assertIsNone(runnable_tool("gtar"))
+
     def test_sshrd_privileged_operation_allows_interactive_sudo(self):
         """The workflow must let sudo display its normal password or Touch ID prompt."""
         with (
@@ -789,8 +1026,11 @@ class ContextTests(unittest.TestCase):
         ):
             sshrd.privileged(["/usr/bin/hdiutil", "resize", "fixture.dmg"])
 
+        # sudo's env_reset drops the hdiutil setting, so env restores it.
         runner.assert_called_once_with([
             "/usr/bin/sudo",
+            "/usr/bin/env",
+            "com_apple_hdiutil_nodeprecatedwarning=1",
             "/usr/bin/hdiutil",
             "resize",
             "fixture.dmg",
@@ -831,8 +1071,10 @@ class ContextTests(unittest.TestCase):
         self.assertTrue((runtime.parent / "tools/sshpass").is_symlink())
 
         # Generated payloads are intentionally resumable across CLI runs.
+        # exist_ok because prepare_runtime copies the whole of device/, so this
+        # directory is already there on any checkout where payloads were built.
         generated = runtime / "payload/operator-note"
-        generated.parent.mkdir()
+        generated.parent.mkdir(exist_ok=True)
         generated.write_text("keep me")
         self.assertEqual(prepare_runtime(context), runtime)
         self.assertEqual(generated.read_text(), "keep me")
@@ -864,6 +1106,56 @@ class ContextTests(unittest.TestCase):
         self.assertIn("report_key", installer)
         self.assertIn("$CHMOD 600", installer)
         self.assertIn("closes during key exchange", (DEVICE / "finalize.sh").read_text())
+
+    def test_normal_boot_dropbear_installs_the_sftp_subsystem_binary(self):
+        """Dropbear execs a compiled-in SFTPSERVER_PATH; the System volume must hold it.
+
+        The path is not configurable at runtime, and OpenSSH 9 and later use SFTP
+        for scp with no fallback, so omitting this binary breaks both sftp and scp
+        against a normally-booted device.
+        """
+        installer = (DEVICE / "install_dropbear.sh").read_text()
+        optional = installer.split("OPTIONAL_FILES=(", 1)[1].split(")", 1)[0]
+        self.assertIn('"usr/libexec/sftp-server|/mnt1/usr/libexec/sftp-server"', optional)
+        self.assertIn("/mnt1/usr/libexec/sftp-server", installer.split("$CHMOD 755", 1)[1])
+        self.assertIn("/mnt1/usr/libexec", installer.split("/bin/mkdir -p", 1)[1])
+        # The archive member the installer names has to exist, or every provisioning
+        # run fails in the preflight loop instead of at install time.
+        payload = SCRIPTS.parent / "payloads" / "ssh.tar.gz"
+        with tarfile.open(payload) as archive:
+            member = archive.getmember("usr/libexec/sftp-server")
+        self.assertTrue(member.isfile())
+
+    def test_optional_dropbear_payload_cannot_fail_the_run_or_the_check(self):
+        """sftp-server is a convenience and must not gate anything boot-critical.
+
+        A sixth fatal transfer would let one flaky copy abort before the chmod and
+        host-key steps, and counting it in the check would fail `fw provision
+        --check` on every device provisioned before the file existed, stopping
+        sshrd_provision.sh --check from running at all.
+        """
+        installer = (DEVICE / "install_dropbear.sh").read_text()
+        critical = installer.split("FILES=(", 1)[1].split(")", 1)[0]
+        self.assertNotIn("sftp-server", critical)
+        # The recovery-critical set still ends with the files a login shell and
+        # com.jbboot need, so nothing optional is transferred ahead of them.
+        for entry in ('"bin/sh|/mnt1/bin/sh"', '"bin/ls|/mnt1/bin/ls"',
+                      '"bin/cat|/mnt1/bin/cat"'):
+            self.assertIn(entry, critical)
+        # Every loop over the optional set has to be non-fatal: no `exit 1`, and the
+        # report status discarded rather than folded into check_failed or fail.
+        standalone = installer.split('for e in "${OPTIONAL_FILES[@]}"')[1:]
+        self.assertEqual(len(standalone), 3, "install, --check and verify loops")
+        for block in standalone:
+            loop = block.split("done", 1)[0]
+            self.assertNotIn("exit 1", loop)
+            self.assertNotIn("check_failed=1", loop)
+            self.assertNotIn("fail=1", loop)
+        # The digest-pinned archive is a local resource, so a missing member there
+        # stays fail-closed in the staging preflight.
+        preflight = installer.split('for e in "${FILES[@]}" "${OPTIONAL_FILES[@]}"', 1)
+        self.assertEqual(len(preflight), 2)
+        self.assertIn("not in the tarball", preflight[1].split("done", 1)[0])
 
     def test_setup_shell_owns_its_usb_forward_and_reports_transport_failure(self):
         """A refused SSH connection must not be mislabeled as missing zsh."""
@@ -902,7 +1194,10 @@ class ContextTests(unittest.TestCase):
 
     def test_userland_provisioning_is_wired_into_device_verification(self):
         provisioner = (DEVICE / "sshrd_provision.sh").read_text()
-        self.assertIn("ticket setup userland pairing screentime injection", provisioner)
+        self.assertLessEqual(
+            {"ticket", "setup", "userland", "pairing", "screentime", "injection"},
+            default_step_set(provisioner, r'^STEPS="([^"]*)"'),
+        )
         self.assertIn("mount -u -o rw /dev/disk1s2", provisioner)
         self.assertIn("Data volume NOT writable", provisioner)
         self.assertIn("verify_userland_patch coreauthd", provisioner)
@@ -914,9 +1209,9 @@ class ContextTests(unittest.TestCase):
         self.assertIn("deploy_userland_daemon coreauthd", provisioner)
         self.assertIn("if ! wants userland", provisioner)
         self.assertIn(".liter8-pairing-fallback", provisioner)
-        self.assertIn('note "l8pair dylib"', provisioner)
-        self.assertIn('note "l8remotepairing dylib"', provisioner)
-        self.assertIn('note "l8coreauth dylib"', provisioner)
+        self.assertIn('verify_system_dylib "l8pair dylib"', provisioner)
+        self.assertIn('verify_system_dylib "l8remotepairing dylib"', provisioner)
+        self.assertIn('verify_system_dylib "l8coreauth dylib"', provisioner)
         self.assertIn('note "ScreenTime overrides"', provisioner)
         self.assertIn('note "Setup CodeDirectory/id"', provisioner)
         self.assertIn('note "System /bin/sh"', provisioner)
@@ -926,6 +1221,54 @@ class ContextTests(unittest.TestCase):
         self.assertIn("SSH_ATTEMPTS=5", provisioner)
         self.assertIn("liter8-ssh-out.XXXXXX", provisioner)
         self.assertIn("liter8-ssh-put.XXXXXX", provisioner)
+
+    def test_provisioning_refuses_cellular_where_the_profile_has_no_baseband(self):
+        """j171aap has no modem: the step is refused before any device contact."""
+        base = {
+            "PATH": "/usr/bin:/bin",
+            "LITER8_LAUNCHD_SHA": "a" * 64,
+            "LITER8_LAUNCHD_CACHE_SHA": "b" * 64,
+            "LITER8_LAUNCHD_CACHE_DAEMONS": "1",
+            "LITER8_SETUP_METHODS": "1",
+        }
+        for value, message in (
+            ("0", "has no baseband; the cellular step does not apply"),
+            ("2", "LITER8_HAS_BASEBAND must be 0 or 1"),
+            (None, "did not provide the reviewed baseband policy"),
+        ):
+            environment = dict(base)
+            if value is not None:
+                environment["LITER8_HAS_BASEBAND"] = value
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [DEVICE / "sshrd_provision.sh", "cellular"],
+                    capture_output=True, text=True, env=environment, check=False, timeout=60,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+
+    def test_no_baseband_drops_every_cellular_expectation(self):
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        fetch = (DEVICE / "fetch_payloads.sh").read_text()
+        runner = (SCRIPTS.parent / "Sources/Liter8CLI/FirmwareWorkflowRunner.swift").read_text()
+        self.assertIn('[ "$step" = cellular ] || no_cellular=', provisioner)
+        self.assertIn('note "CommCenter patch" "not used: this board has no baseband"', provisioner)
+        # Execute the real FDR verification branch: upstream replaced the old
+        # local state variable with the shared dylib verifier.
+        fdr_check = provisioner.split(
+            'verify_system_dylib "l8coreauth dylib" payload/l8coreauth.dylib /mnt1/usr/lib/l8coreauth.dylib\n', 1
+        )[1].split('# Reported separately from the dylib:', 1)[0]
+        for policy in ("0", "1"):
+            script = ('note() { printf "NOTE %s %s\\n" "$1" "$2"; }; '
+                      'verify_system_dylib() { printf "VERIFY %s\\n" "$1"; };\n' + fdr_check)
+            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                                    env=dict(os.environ, HAS_BASEBAND=policy), check=True)
+            self.assertEqual("VERIFY l8fdr dylib" in result.stdout, policy == "1")
+            if policy == "0":
+                self.assertIn("not used: this board has no baseband", result.stdout)
+        self.assertIn('[ "$item" = cellular ] || no_cellular=', fetch)
+        self.assertIn('selectedEnvironment["LITER8_HAS_BASEBAND"] = profile.hasBaseband ? "1" : "0"',
+                      runner)
 
     def test_provisioning_help_needs_no_device_environment_or_host_tools(self):
         environment = os.environ.copy()
@@ -993,7 +1336,10 @@ class ContextTests(unittest.TestCase):
 
         self.assertIn("-install_name /usr/lib/l8pair.dylib", builder)
         self.assertIn('"$BASE/l8pair_auth.m"', builder)
-        self.assertIn("sileo helpers cache injection pairing", payload_builder)
+        self.assertLessEqual(
+            {"sileo", "helpers", "cache", "injection", "pairing"},
+            default_step_set(payload_builder, r'^WANT="\$\{\*:-([^}]*)\}"'),
+        )
         self.assertIn('"lockdownd": ("/usr/lib/l8pair.dylib"', fixups)
 
         self.assertIn('strcmp(program, "remotepairingdeviced")', remotexpc_source)
@@ -1052,7 +1398,245 @@ class ContextTests(unittest.TestCase):
         self.assertIn("kRatchetStateBytes = 0x14b", coreauth_source)
         self.assertIn("length >= kRatchetStateBytes", coreauth_source)
         self.assertIn("method_setImplementation", coreauth_source)
-        self.assertIn('dylib_path = "/usr/lib/l8coreauth.dylib"', fixups)
+        self.assertIn('"coreauthd": ("/usr/lib/l8coreauth.dylib"', fixups)
+
+    def test_keychain_master_is_owned_by_the_securityd_account(self):
+        """A root-owned master is unreadable to securityd, which runs as _securityd.
+
+        Runs the provisioner's own securityd_uid and keychain_master_state
+        against a scratch tree, with sh_dev stubbed to run there locally, so
+        the verdicts are the ones the device check would print.
+        """
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        self.assertNotIn("chown 0:0 '$K_MASTER", provisioner)
+        self.assertIn('keychain_master_state "$SECD_UID"', provisioner)
+        # Stock ownership is _securityd:wheel; a directory provisioning has to
+        # create gets the measured 24B156 stock 0755 instead of a root owner.
+        # The ramdisk has no chown on PATH, so a bare `chown` would silently do
+        # nothing: every owner change names /usr/sbin/chown and must abort on
+        # failure.
+        self.assertIn("RAMDISK_CHOWN=/usr/sbin/chown", provisioner)
+        self.assertIn("$RAMDISK_CHOWN $K_UID:0 '$K_MASTER' || exit 1", provisioner)
+        self.assertIn("$RAMDISK_CHOWN $K_UID:0 /mnt2/Keychains || exit 1", provisioner)
+        self.assertIn("$RAMDISK_CHOWN 0:0 '$K_MARKER' || exit 1", provisioner)
+        self.assertIn("chmod 0755 /mnt2/Keychains", provisioner)
+        self.assertNotIn("mkdir -p /mnt2/Keychains", provisioner)
+        self.assertNotRegex(provisioner, r"(?m)^\s*chown ", "a bare chown silently fails on the ramdisk")
+        bodies = []
+        for name in ("securityd_uid", "keychain_master_state"):
+            match = re.search(rf"^{name}\(\) {{\n.*?^}}\n", provisioner, re.M | re.S)
+            self.assertIsNotNone(match, f"{name}() is no longer defined in sshrd_provision.sh")
+            bodies.append(match.group(0))
+        helpers = "\n".join(bodies)
+        uid = os.getuid()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mnt1/private/etc").mkdir(parents=True)
+            (root / "mnt1/private/etc/passwd").write_text(
+                "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+                f"_securityd:*:{uid}:{uid}:securityd:/var/empty:/usr/bin/false\n"
+            )
+            (root / "mnt2/Keychains").mkdir(parents=True)
+            master = root / "mnt2/Keychains/l8keychain.master"
+            stub = (
+                'sh_dev() { sh -c "$(printf %s "$1" | '
+                f'sed -e "s#/mnt1#{root}/mnt1#g" -e "s#/mnt2#{root}/mnt2#g")"; }}\n'
+            )
+
+            def state(expected_uid):
+                """Return '<parsed securityd uid>|<master verdict for expected_uid>'."""
+                script = (stub + helpers +
+                          f'printf "%s|%s" "$(securityd_uid)" "$(keychain_master_state {expected_uid})"\n')
+                return subprocess.run(["sh", "-c", script], capture_output=True,
+                                      text=True, check=True).stdout
+
+            self.assertEqual(state(uid), f"{uid}|MISSING")
+            master.write_bytes(b"k" * 32)
+            master.chmod(0o600)
+            self.assertEqual(state(uid), f"{uid}|OK")
+            # Owned by an account other than securityd's: the 24B156 failure.
+            self.assertIn("MISMATCH (owner uid", state(uid + 1))
+            master.chmod(0o640)
+            self.assertIn("MISMATCH (mode", state(uid))
+            master.chmod(0o600)
+            master.write_bytes(b"k" * 31)
+            self.assertIn("MISMATCH (size 31", state(uid))
+            # A symlink is not a missing master: the shim refuses it with
+            # O_NOFOLLOW, so it has to be reported as the fault it is.
+            real = root / "mnt2/Keychains/real.master"
+            real.write_bytes(b"k" * 32)
+            real.chmod(0o600)
+            master.unlink()
+            master.symlink_to(real)
+            self.assertIn("MISMATCH (symlink", state(uid))
+
+    def test_airport_credential_shim_is_narrow_and_marker_gated(self):
+        source = (DEVICE / "wififix/l8wifi.c").read_text()
+        builder = (DEVICE / "wififix/build.sh").read_text()
+        payload_builder = (DEVICE / "fetch_payloads.sh").read_text()
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        fixups = (DEVICE / "userland_fixups.py").read_text()
+
+        # The shim claims exactly the AirPort generic-password item and
+        # leaves every other keychain request to the real implementation.
+        self.assertIn('CFSTR("AirPort")', source)
+        self.assertIn("kSecClassGenericPassword", source)
+        self.assertIn("kSecUseSystemKeychain", source)
+        self.assertIn("is_airport_password_query", source)
+        self.assertIn("fallback_enabled()", source)
+        self.assertIn('strcmp(program, L8WIFI_TARGET_PROGRAM)', source)
+        self.assertIn("O_NOFOLLOW", source)
+        self.assertIn("DYLD_INTERPOSE(l8_SecItemCopyMatching", source)
+        self.assertIn("DYLD_INTERPOSE(l8_SecItemAdd", source)
+        self.assertIn("DYLD_INTERPOSE(l8_SecItemUpdate", source)
+        self.assertIn("DYLD_INTERPOSE(l8_SecItemDelete", source)
+
+        # The marker is what turns the shim on, and it must be the operator's
+        # to create: root-owned and not group or other writable.
+        self.assertIn("L8WIFI_MARKER_UID 0", source)
+        self.assertIn("S_ISREG(status.st_mode)", source)
+        self.assertIn("(status.st_mode & (S_IWGRP | S_IWOTH)) == 0", source)
+
+        # The store holds the password, so it must be private.
+        self.assertIn("S_IRUSR | S_IWUSR", source)
+        self.assertIn("kMaximumStoreBytes", source)
+
+        # The dylib belongs on the sealed System volume: a restricted platform
+        # binary declines to load a dylib from anywhere else.
+        self.assertIn("-install_name /usr/lib/l8wifi.dylib", builder)
+        self.assertIn("-framework Security", builder)
+        self.assertIn("-not_for_dyld_shared_cache", builder)
+        self.assertIn('"wifid": ("/usr/lib/l8wifi.dylib"', fixups)
+        self.assertIn('"wifid.load-l8wifi"', fixups)
+
+        # The payload set builds and ships it, and the provisioning step
+        # deploys the dylib, patches wifid and enables the marker.
+        self.assertIn("wififix/l8wifi.dylib", payload_builder)
+        self.assertIn('"/usr/lib/l8wifi.dylib"', fixups)
+        self.assertIn("deploy_wifi_library", provisioner)
+        self.assertIn("deploy_userland_daemon wifid", provisioner)
+        self.assertIn("enable_wifi_credentials", provisioner)
+        self.assertIn("verify_userland_patch wifid /mnt1/usr/sbin/wifid", provisioner)
+        self.assertIn('verify_system_dylib "l8wifi dylib"', provisioner)
+        self.assertIn("AirPort credential marker", provisioner)
+        self.assertIn("/mnt1/usr/lib/.liter8-wifi-credentials", provisioner)
+        self.assertIn("/mnt1/usr/lib/l8wifi.dylib", provisioner)
+        self.assertLessEqual(
+            {"sileo", "helpers", "cache", "injection", "pairing", "wifi"},
+            default_step_set(payload_builder, r'^WANT="\$\{\*:-([^}]*)\}"'),
+        )
+        self.assertLessEqual(
+            {"ticket", "setup", "userland", "pairing", "wifi"},
+            default_step_set(provisioner, r'^STEPS="([^"]*)"'),
+        )
+
+    def test_oslog_reader_is_pinned_installed_and_verified(self):
+        """The log reader is a fixed resource and reaches the device intact."""
+        payload = SCRIPTS.parent / "payloads/oslog"
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        logdev = (SCRIPTS.parent / "tools/logdev").read_text()
+
+        # The binary is a pinned resource, not something a build produces.
+        self.assertTrue(payload.is_file())
+        self.assertEqual(sha256_file(payload), OSLOG_SHA256)
+        self.assertTrue(os.access(payload, os.X_OK))
+
+        # It reaches the device as a symlink into the immutable resources, so
+        # the mutable work directory can never supply a different binary.
+        context = Context(
+            profile_id="iphone12,1-n104ap-24A5390f",
+            work=self.work,
+            source=self.source,
+            cfw=self.work / "CFW",
+            components={},
+            liter8=self.liter8,
+            resources=SCRIPTS.parent,
+        )
+        runtime = prepare_runtime(context)
+        staged = runtime / "oslog"
+        self.assertTrue(staged.is_symlink())
+        self.assertEqual(staged.resolve(), payload.resolve())
+        self.assertEqual(sha256_file(staged), OSLOG_SHA256)
+
+        # A resource whose bytes are not the pinned ones must fail closed,
+        # rather than installing a reader that was never validated.
+        with tempfile.TemporaryDirectory(prefix="liter8-oslog-") as directory:
+            resources = Path(directory)
+            (resources / "device").mkdir()
+            (resources / "device/bootstrap_1900.tar.zst").write_bytes(b"")
+            (resources / "tools").mkdir()
+            (resources / "payloads").mkdir()
+            (resources / "payloads/ssh.tar.gz").symlink_to(
+                SCRIPTS.parent / "payloads/ssh.tar.gz"
+            )
+            (resources / "payloads/oslog").write_bytes(b"not the reader")
+            broken = Context(
+                profile_id="iphone12,1-n104ap-24A5390f",
+                work=self.work,
+                source=self.source,
+                cfw=self.work / "CFW",
+                components={},
+                liter8=self.liter8,
+                resources=resources,
+            )
+            with self.assertRaises(WorkflowError):
+                prepare_runtime(broken)
+
+        # The device copy lands in root's home on the Data volume, which is
+        # the only writable place on a booted device, and it is compared byte
+        # for byte after the transfer.
+        self.assertIn("/mnt2/root/oslog", provisioner)
+        self.assertIn("oslog readback hash mismatch", provisioner)
+        self.assertIn("com.apple.private.logging.stream", provisioner)
+        self.assertLessEqual(
+            {"logging"},
+            default_step_set(provisioner, r'^STEPS="([^"]*)"'),
+        )
+
+        # The reader is a convenience and nothing else on the device depends
+        # on it, so its absence must not make the verification say "do not
+        # boot". It is reported, and the reporting helper cannot fail.
+        self.assertIn('report "oslog reader"', provisioner)
+        self.assertNotIn('note "oslog reader"', provisioner)
+        report = re.search(r"^report\(\) \{\n(.*?)^\}", provisioner, re.M | re.S)
+        self.assertIsNotNone(report, "the report helper is missing")
+        self.assertNotIn("FAIL=1", report.group(1))
+
+        # The host helper reads the device's log through the same path.
+        self.assertIn("/var/root/oslog", logdev)
+
+    def test_oslog_reader_resolves_in_the_checkout_and_the_staged_runtime(self):
+        """The reader is found wherever the provisioning script is run from.
+
+        The staged runtime carries it beside the scripts, and the checkout
+        has it one level up. A run from the checkout that cannot find it
+        would stop half way through the device work.
+        """
+        provisioner = (DEVICE / "sshrd_provision.sh").read_text()
+        payload = SCRIPTS.parent / "payloads/oslog"
+        resolution = re.search(
+            r'^OSLOG="\$BASE/oslog"\n\[ -f "\$OSLOG" \] \|\| OSLOG="\$BASE/\.\./payloads/oslog"$',
+            provisioner,
+            re.M,
+        )
+        self.assertIsNotNone(resolution, "the reader resolution is missing")
+
+        def resolved(base: Path) -> Path:
+            result = subprocess.run(
+                ["sh", "-c", f'BASE="{base}"; {resolution.group(0)}; printf %s "$OSLOG"'],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return Path(result.stdout).resolve()
+
+        # From the checkout: the committed copy one level up.
+        self.assertEqual(resolved(DEVICE), payload.resolve())
+        # From the staged runtime: the symlink beside the scripts.
+        with tempfile.TemporaryDirectory(prefix="liter8-oslog-") as directory:
+            staged = Path(directory)
+            (staged / "oslog").symlink_to(payload)
+            self.assertEqual(resolved(staged), payload.resolve())
 
     def test_userland_builder_preserves_identity_and_entitlements(self):
         liter8 = SCRIPTS.parent / ".build/debug/liter8"
@@ -1097,86 +1681,222 @@ class ContextTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "changed after generation"):
             validate_boot_set(fixture_context, "restore")
 
-    def test_ipad_boot_sequence_uses_erase_identity_components(self):
-        # The 23H30 j171aap erase identity has these keys and no SPTM/TXM,
-        # PMP, or WCH. The boot set must be buildable without those artifacts.
+    def test_normal_boot_manifest_records_the_public_kernel_plan(self):
+        fixture_context = self.make_boot_set("normal", kernel_plan="boot-public")
+        manifest = json.loads((self.work / "Ramdisk/liter8-boot.json").read_text())
+        self.assertEqual(manifest["kernelPlan"], "boot-public")
+        self.assertEqual(validate_boot_set(fixture_context, "normal"), self.work / "Ramdisk")
+
+    def test_normal_boot_manifest_records_the_txm_plan(self):
+        # boot-permissive relaxes code signing for every process, so a boot set
+        # has to say which TXM it carries, and the extra key must not break
+        # fw boot.
+        fixture_context = self.make_boot_set(
+            "normal", kernel_plan="boot-jit", txm_plan="boot-permissive"
+        )
+        manifest = json.loads((self.work / "Ramdisk/liter8-boot.json").read_text())
+        self.assertEqual(manifest["txmPlan"], "boot-permissive")
+        self.assertEqual(validate_boot_set(fixture_context, "normal"), self.work / "Ramdisk")
+
+    def test_normal_boot_is_built_for_function_hooks(self):
+        # No switch: every normal boot carries both code-signing relaxations.
+        self.assertEqual(normal_boot_plans(patch_txm=True), ("boot-jit", "boot-permissive"))
+
+    def test_no_txm_plan_without_txm_in_the_identity(self):
+        # j171aap has no SPTM/TXM: only the kernel half applies there.
+        self.assertEqual(normal_boot_plans(patch_txm=False), ("boot-jit", None))
+
+    def test_normal_boot_plans_with_explicit_tfp0(self):
+        self.assertEqual(
+            normal_boot_plans(patch_txm=True, tfp0=True),
+            ("boot-tfp0", "boot-permissive"),
+        )
+
+    def test_tfp0_cannot_override_the_conservative_recovery_plans(self):
+        for patch_txm in (False, True):
+            with self.subTest(patch_txm=patch_txm), patch.dict(
+                os.environ, {"LITER8_DISABLE_TWEAK_HOOKS": "1"}, clear=True
+            ):
+                with self.assertRaisesRegex(WorkflowError, "tfp0 cannot be combined"):
+                    normal_boot_plans(patch_txm=patch_txm, tfp0=True)
+
+    def test_boot_sequence_uses_only_firmware_in_the_identity(self):
+        # The j171aap 23H30 erase identity has no SPTM/TXM, PMP or WCH, and its
+        # profile says so. The absence alone is not enough any more.
         components = {
             name: f"Firmware/{name}.im4p" for name in (
                 "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
                 "RestoreTrustCache", "SIO", "SEP",
             )
         }
-        fixture_context = self.make_boot_set("restore", components, firmware_components=IPAD_BOOT_FIRMWARE)
-        sequence = selected_firmware_sequence(components, "restore", IPAD_BOOT_FIRMWARE)
+        fixture_context = self.make_boot_set(
+            "restore", components=components, optional_firmware=J171AAP_OPTIONAL)
         self.assertEqual(
-            [name for name, _, _ in sequence],
+            [name for name, _, _ in selected_firmware_sequence(
+                components, "restore", optional_firmware=J171AAP_OPTIONAL)],
             ["RestoreLogo.img4", "ANE.img4", "AOP.img4", "AVE.img4",
              "GFX.img4", "ISP.img4", "RestoreTrustCache.img4", "SIO.img4"],
         )
         self.assertEqual(validate_boot_set(fixture_context, "restore"), self.work / "Ramdisk")
-        self.assertFalse(has_txm(components, "restore", IPAD_BOOT_FIRMWARE))
+        self.assertFalse(has_txm(components, "restore"))
 
-    def test_ipad_normal_boot_uses_static_trust_cache(self):
+    def test_rejects_an_identity_missing_firmware_common_to_every_board(self):
+        """A dropped common image must fail here, not reach the device.
+
+        Only SPTM, PMP and WCH may be absent, and only because j171aap has no
+        SPTM. Selecting by what the identity happens to contain would omit a
+        common image silently, and validate_boot_set derives its required
+        filenames from the same result, so nothing downstream would catch it.
+        """
+        # SPTM and TXM travel together or has_txm rejects the pair first.
+        n104 = {name: name for name, _, _ in PASSTHROUGH_IMG4}
+        n104["Ap,RestoreTrustedExecutionMonitor"] = "txm.im4p"
+        j171aap = {
+            name: f"Firmware/{name}.im4p" for name in (
+                "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
+                "RestoreTrustCache", "SIO", "SEP",
+            )
+        }
+        for board, components, optional in (
+            ("n104", n104, frozenset()),
+            ("j171aap", j171aap, J171AAP_OPTIONAL),
+        ):
+            for dropped in ("ANE", "AOP", "AVE", "GFX", "ISP", "SIO", "SEP", "RestoreLogo"):
+                partial = {k: v for k, v in components.items() if k != dropped}
+                with self.subTest(board=board, dropped=dropped):
+                    with self.assertRaisesRegex(
+                        WorkflowError, f"missing required boot firmware: {dropped}"
+                    ):
+                        selected_firmware_sequence(
+                            partial, "restore", optional_firmware=optional
+                        )
+
+    def test_optional_firmware_is_optional_only_where_the_profile_says_so(self):
+        """The same absence must pass for j171aap and fail for n104ap.
+
+        Deciding by presence alone is what let an n104 identity missing PMP or
+        WCH ship an incomplete chain: those images were mandatory in the n104
+        workflow and only j171aap has the documented exception.
+        """
+        components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
+        components["Ap,RestoreTrustedExecutionMonitor"] = "txm.im4p"
+        # Dropping SPTM drops TXM with it; has_txm owns that pairing and has its
+        # own test.
+        for dropped in (
+            ("Ap,SecurePageTableMonitor", "Ap,RestoreTrustedExecutionMonitor"),
+            ("PMP",),
+            ("WCHFirmwareUpdater",),
+        ):
+            partial = {k: v for k, v in components.items() if k not in dropped}
+            with self.subTest(board="j171aap", dropped=dropped[0]):
+                selected = [name for name, _, _ in selected_firmware_sequence(
+                    partial, "restore", optional_firmware=J171AAP_OPTIONAL)]
+                self.assertNotIn(f"{dropped[0]}.img4", selected)
+                self.assertIn("ANE.img4", selected)
+            with self.subTest(board="n104ap", dropped=dropped[0]):
+                # n104ap declares nothing optional, which is every profile today.
+                with self.assertRaisesRegex(
+                    WorkflowError, f"missing required boot firmware: .*{re.escape(dropped[0])}"
+                ):
+                    selected_firmware_sequence(partial, "restore")
+
+    def test_the_j171aap_profile_declares_exactly_the_tested_optional_set(self):
+        """J171AAP_OPTIONAL stands in for the Swift profile, so it must match it.
+
+        Source-level only: it ties these tests to what IPSWManifest.swift
+        declares, and that every other profile declares nothing optional.
+        """
+        source = (SCRIPTS.parent / "Sources/Liter8Core/Firmware/IPSWManifest.swift").read_text()
+        registry = source.split("public enum DeviceWorkflowRegistry", 1)[1]
+        blocks = re.split(r"\n\s*DeviceWorkflowProfile\(\n", registry)[1:]
+        declared = {}
+        for block in blocks:
+            profile_id = re.search(r'id: "([^"]+)"', block)[1]
+            optional = re.search(r"optionalPassthroughFirmware: \[(.*?)\]", block, re.S)
+            declared[profile_id] = frozenset(
+                re.findall(r'"([^"]+)"', optional[1]) if optional else ())
+        for profile_id in ("ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128",
+                           "ipad11,6-j171aap-23H131"):
+            self.assertEqual(declared.pop(profile_id), J171AAP_OPTIONAL, profile_id)
+        self.assertTrue(declared)
+        for profile_id, optional in declared.items():
+            self.assertEqual(optional, frozenset(), profile_id)
+
+    def test_rejects_an_optional_list_naming_firmware_that_is_not_passthrough(self):
+        """A typo in a profile must fail loudly rather than widen nothing."""
+        components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
+        components["Ap,RestoreTrustedExecutionMonitor"] = "txm.im4p"
+        with self.assertRaisesRegex(WorkflowError, "not passthrough: PMPP"):
+            selected_firmware_sequence(
+                components, "restore", optional_firmware=frozenset({"PMPP"})
+            )
+
+    def test_rejects_an_identity_missing_the_selected_trust_cache(self):
+        """Exactly one trust cache is sent, and it is the one the profile picks."""
+        components = {
+            name: name for name, _, _ in PASSTHROUGH_IMG4 if name != "StaticTrustCache"
+        }
+        components["Ap,TrustedExecutionMonitor"] = "txm.im4p"
+        with self.assertRaisesRegex(WorkflowError, "missing required boot firmware: StaticTrustCache"):
+            selected_firmware_sequence(components, "normal", static_trust_cache=True)
+        # The other cache being absent is irrelevant when it is not selected.
+        self.assertIn(
+            "RestoreTrustCache.img4",
+            [name for name, _, _ in selected_firmware_sequence(components, "normal")],
+        )
+
+    def test_static_trust_cache_is_profile_selected_for_normal_boot_only(self):
         components = {
             name: f"Firmware/{name}.im4p" for name in (
                 "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
                 "StaticTrustCache", "RestoreTrustCache", "SIO", "SEP",
             )
         }
-        firmware = IPAD_BOOT_FIRMWARE
-        normal = [name for name, _, _ in selected_firmware_sequence(components, "normal", firmware, "StaticTrustCache")]
-        restore = [name for name, _, _ in selected_firmware_sequence(components, "restore", firmware, "StaticTrustCache")]
-        self.assertIn("StaticTrustCache.img4", normal)
-        self.assertNotIn("RestoreTrustCache.img4", normal)
-        self.assertIn("RestoreTrustCache.img4", restore)
-        self.assertNotIn("StaticTrustCache.img4", restore)
+
+        def names(mode, static):
+            return [name for name, _, _ in selected_firmware_sequence(
+                components, mode, static_trust_cache=static,
+                optional_firmware=J171AAP_OPTIONAL)]
+
+        self.assertIn("StaticTrustCache.img4", names("normal", True))
+        self.assertNotIn("RestoreTrustCache.img4", names("normal", True))
+        for mode, static in (("normal", False), ("restore", True), ("restore", False)):
+            self.assertIn("RestoreTrustCache.img4", names(mode, static))
+            self.assertNotIn("StaticTrustCache.img4", names(mode, static))
+
+    def test_no_tweaks_is_the_only_way_back_to_the_conservative_plans(self):
+        # fw get-boot always writes the switch as 0 or 1; --no-tweaks is the
+        # recovery path for a wrong code-signing patch on a new build.
+        cases = [
+            ({}, True, ("boot-jit", "boot-permissive")),
+            ({"LITER8_DISABLE_TWEAK_HOOKS": "0"}, True, ("boot-jit", "boot-permissive")),
+            ({"LITER8_DISABLE_TWEAK_HOOKS": "1"}, True, ("boot-public", "boot")),
+            ({"LITER8_DISABLE_TWEAK_HOOKS": "0"}, False, ("boot-jit", None)),
+            ({"LITER8_DISABLE_TWEAK_HOOKS": "1"}, False, ("boot-public", None)),
+            # The flag this replaced no longer exists, so it must not matter.
+            ({"LITER8_ENABLE_TWEAK_HOOKS": "1", "LITER8_DISABLE_TWEAK_HOOKS": "1"}, False,
+             ("boot-public", None)),
+        ]
+        for environment, patch_txm, expected in cases:
+            with patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(normal_boot_plans(patch_txm=patch_txm), expected, environment)
+
+    def test_rejects_an_unexpected_tweak_hook_switch(self):
+        with patch.dict(os.environ, {"LITER8_DISABLE_TWEAK_HOOKS": "yes"}, clear=True):
+            with self.assertRaisesRegex(WorkflowError, "must be 0 or 1"):
+                normal_boot_plans(patch_txm=True)
 
     def test_rejects_partial_sptm_txm_boot_chain(self):
         components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
         del components["Ap,SecurePageTableMonitor"]
         components["Ap,RestoreTrustedExecutionMonitor"] = "txm.im4p"
+        # SPTM has to be legitimately optional here, or the missing-firmware
+        # check rejects it before has_txm can see the broken pair. The pairing
+        # rule is what this test is about.
         with self.assertRaisesRegex(WorkflowError, "incomplete restore SPTM/TXM pair"):
-            selected_firmware_sequence(components, "restore", IPAD_BOOT_FIRMWARE)
-
-    def test_iphone_boot_preserves_the_complete_firmware_order(self):
-        components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
-        components["Ap,RestoreTrustedExecutionMonitor"] = "txm.im4p"
-        sequence = selected_firmware_sequence(components, "restore")
-        self.assertEqual([name for name, _, _ in sequence], [
-            "RestoreLogo.img4", "ANE.img4", "AOP.img4", "AVE.img4", "SPTM.img4",
-            "TXM.img4", "GFX.img4", "ISP.img4", "PMP.img4", "RestoreTrustCache.img4",
-            "SIO.img4", "WCH.img4",
-        ])
-
-    def test_missing_iphone_peripheral_is_not_silently_omitted(self):
-        for missing in DEFAULT_BOOT_FIRMWARE:
-            components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
-            components["Ap,RestoreTrustedExecutionMonitor"] = "txm.im4p"
-            del components[missing]
-            with self.subTest(component=missing), self.assertRaises(WorkflowError):
-                selected_firmware_sequence(components, "restore")
-
-    def test_absent_monitor_pair_requires_explicit_profile_policy(self):
-        components = {name: name for name in IPAD_BOOT_FIRMWARE}
-        components["RestoreTrustCache"] = "cache.im4p"
-        with self.assertRaisesRegex(WorkflowError, "disagrees with the boot profile"):
-            selected_firmware_sequence(components, "restore")
-
-    def test_missing_static_cache_is_not_replaced_by_restore_cache(self):
-        components = {name: name for name in IPAD_BOOT_FIRMWARE}
-        components["RestoreTrustCache"] = "cache.im4p"
-        with self.assertRaisesRegex(WorkflowError, "StaticTrustCache"):
-            selected_firmware_sequence(components, "normal", IPAD_BOOT_FIRMWARE, "StaticTrustCache")
-
-    def test_unknown_boot_mode_fails_before_upload(self):
-        with self.assertRaisesRegex(WorkflowError, "unknown boot mode"):
-            selected_firmware_sequence({}, "unknown")
-
-    def test_normal_boot_manifest_records_the_public_kernel_plan(self):
-        fixture_context = self.make_boot_set("normal", kernel_plan="boot-public")
-        manifest = json.loads((self.work / "Ramdisk/liter8-boot.json").read_text())
-        self.assertEqual(manifest["kernelPlan"], "boot-public")
-        self.assertEqual(validate_boot_set(fixture_context, "normal"), self.work / "Ramdisk")
+            selected_firmware_sequence(
+                components, "restore", optional_firmware=J171AAP_OPTIONAL
+            )
 
     def test_restore_boot_sequence_sends_ramdisk_before_devicetree(self):
         fixture_context = self.make_boot_set("restore")
@@ -1202,11 +1922,12 @@ class ContextTests(unittest.TestCase):
             ["/custom/irecovery", "-c", "bootx"],
         )
 
-    def make_boot_set(self, mode, components=None, *, kernel_plan=None,
-                      firmware_components=DEFAULT_BOOT_FIRMWARE, normal_trust_cache="RestoreTrustCache"):
+    def make_boot_set(self, mode, *, kernel_plan=None, txm_plan=None, components=None,
+                      optional_firmware=frozenset()):
         staging = self.work / "boot-staging"
         staging.mkdir()
         if components is None:
+            # The iPhone 11 identity: every passthrough image plus TXM.
             components = {name: name for name, _, _ in PASSTHROUGH_IMG4}
             components[
                 "Ap,TrustedExecutionMonitor" if mode == "normal"
@@ -1214,7 +1935,8 @@ class ContextTests(unittest.TestCase):
             ] = "txm.im4p"
         names = {
             "iBSS.raw", "iBEC.img4", "DeviceTree.img4", "SEP.img4", "Kernelcache.img4",
-            *(name for name, _, _ in selected_firmware_sequence(components, mode, firmware_components, normal_trust_cache)),
+            *(name for name, _, _ in selected_firmware_sequence(
+                components, mode, optional_firmware=optional_firmware)),
         }
         if mode == "restore":
             names.add("RestoreRamdisk.img4")
@@ -1227,10 +1949,12 @@ class ContextTests(unittest.TestCase):
             "profile_id": "fixture-profile",
             "work": self.work,
             "components": components,
-            "boot_firmware_components": firmware_components,
-            "normal_trust_cache": normal_trust_cache,
+            "normal_boot_static_trust_cache": False,
+            "optional_passthrough_firmware": optional_firmware,
         })()
-        write_boot_manifest(fixture_context, staging, mode, kernel_plan=kernel_plan)
+        write_boot_manifest(
+            fixture_context, staging, mode, kernel_plan=kernel_plan, txm_plan=txm_plan
+        )
         publish_directory(staging, self.work / "Ramdisk")
         return fixture_context
 
@@ -1355,6 +2079,113 @@ class MeasureGuardsTests(unittest.TestCase):
             with self.assertRaises(WorkflowError) as raised:
                 measure_guards.measure(Path(scratch))
             self.assertIn("sbin/launchd", str(raised.exception))
+
+
+class TaskAccessBootRecordsTests(unittest.TestCase):
+    def test_stale_release_records_are_rejected(self):
+        from types import SimpleNamespace
+        root = SCRIPTS.parent
+        manifest = json.loads((root / "fixtures/23H30/j171aap/kernel-boot-jit-j171aap-23H30.json").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            path = state / "patch-records/boot-kernel.json"
+            path.parent.mkdir()
+            context = SimpleNamespace(state=state, profile_id="ipad11,6-j171aap-23H30")
+            records = manifest["expectedPatches"]
+            path.write_text(json.dumps(records))
+            verify_task_access_records(context, "boot-jit")
+            for damaged in ([r for r in records if not r["id"].startswith("kernel.task-access.")],
+                            [r for r in records if r["id"] != "kernel.task-access.conversion.1"]):
+                path.write_text(json.dumps(damaged))
+                with self.assertRaises(WorkflowError):
+                    verify_task_access_records(context, "boot-jit")
+            verify_task_access_records(context, "boot-public")
+            # Every point release keeps the same check: changing the workflow
+            # ID must never let a stale CLI omit the task-access records.
+            for profile in ("ipad11,6-j171aap-23H128", "ipad11,6-j171aap-23H131"):
+                context.profile_id = profile
+                path.write_text(json.dumps(damaged))
+                with self.assertRaises(WorkflowError):
+                    verify_task_access_records(context, "boot-jit")
+                path.write_text(json.dumps(records))
+                verify_task_access_records(context, "boot-jit")
+            context.profile_id = "iphone11-n104ap-24A435"
+            path.write_text(json.dumps(damaged))
+            verify_task_access_records(context, "boot-jit")
+
+
+class IBECAdditionalPlanTests(unittest.TestCase):
+    """The profile's iBEC plans reach the normal-boot iBEC and nothing else.
+
+    Mocked host side: this records which iBoot plans are applied to which
+    file, not whether the patched iBEC boots. The device result is recorded
+    in docs/runs/IPAD8_J171AAP_23H128.md.
+    """
+
+    class FakeContext:
+        def __init__(self, state, ibec_plans):
+            self.state = state
+            self.work = state
+            self.components = {
+                name: f"Firmware/{name}.im4p" for name in (
+                    "iBSS", "iBEC", "LLB", "iBoot", "DeviceTree", "KernelCache",
+                    "RestoreLogo", "ANE", "AOP", "AVE", "GFX", "ISP",
+                    "StaticTrustCache", "RestoreTrustCache", "SIO", "SEP",
+                    "RestoreRamDisk",
+                )
+            }
+            self.normal_boot_static_trust_cache = True
+            self.optional_passthrough_firmware = J171AAP_OPTIONAL
+            self.normal_ibss_additional_plans = ()
+            self.restore_ibss_additional_plans = ()
+            self.normal_ibec_additional_plans = ibec_plans
+            self.applied = []
+
+        def component(self, name, *, in_cfw=False):
+            return self.state / f"{name}.src"
+
+        def extract_im4p(self, source, output):
+            Path(output).write_bytes(b"raw")
+
+        def repack_im4p(self, source, raw, output):
+            Path(output).write_bytes(b"im4p")
+
+        def apply(self, component, plan, target, *, record_name, capture_records=True):
+            self.applied.append((component, plan, Path(target).name))
+
+    def build(self, mode, ibec_plans):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            context = self.FakeContext(state, ibec_plans)
+            with patch.object(boot_artifacts.Context, "load", return_value=context), \
+                    patch.object(boot_artifacts, "ticket_from_environment", return_value=state / "t"), \
+                    patch.object(boot_artifacts, "create_img4"), \
+                    patch.object(boot_artifacts, "publish_directory"), \
+                    patch.object(boot_artifacts, "write_boot_manifest"), \
+                    patch.object(boot_artifacts, "verify_task_access_records"), \
+                    patch("sshrd.build_sshrd"), \
+                    patch("shutil.copy2"), \
+                    redirect_stdout(io.StringIO()):
+                (boot_artifacts.build_normal_boot if mode == "normal"
+                 else boot_artifacts.build_restore_boot)()
+            return [entry for entry in context.applied if entry[0] == "iboot"]
+
+    def test_normal_boot_applies_the_ibec_plan_to_ibec_after_ibss_normal(self):
+        self.assertEqual(self.build("normal", ("ibec-allow-duplicate-trust-cache",)), [
+            ("iboot", "ibss-normal", "iBSS.raw"),
+            ("iboot", "ibss-normal", ".iBEC.raw"),
+            ("iboot", "ibec-allow-duplicate-trust-cache", ".iBEC.raw"),
+        ])
+
+    def test_without_the_plan_the_normal_boot_is_unchanged(self):
+        self.assertEqual(self.build("normal", ()), [
+            ("iboot", "ibss-normal", "iBSS.raw"),
+            ("iboot", "ibss-normal", ".iBEC.raw"),
+        ])
+
+    def test_sshrd_never_takes_the_ibec_plan(self):
+        applied = self.build("restore", ("ibec-allow-duplicate-trust-cache",))
+        self.assertNotIn("ibec-allow-duplicate-trust-cache", [plan for _, plan, _ in applied])
 
 
 if __name__ == "__main__":

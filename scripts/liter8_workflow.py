@@ -20,8 +20,53 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+# macOS 27 deprecated hdiutil's verbs, so each one prints a replacement whose
+# flags it only partly translates. Set in the environment because the helpers
+# also reach hdiutil through bare subprocess.run; export it empty to see the
+# warnings again.
+HDIUTIL_QUIET_VARIABLE = "com_apple_hdiutil_nodeprecatedwarning"
+os.environ.setdefault(HDIUTIL_QUIET_VARIABLE, "1")
+
+# Searched after PATH, which does not always carry either prefix. Keep this in
+# step with HostTool.homebrewBinaryDirectories: a tool Preflight reports as
+# runnable has to be one the helpers can find too.
+HOMEBREW_BINARY_DIRECTORIES = ("/opt/homebrew/bin", "/usr/local/bin")
+
+
 class WorkflowError(RuntimeError):
     """A clear operator-facing workflow failure."""
+
+
+def _require_regular_file(path: Path) -> None:
+    """Refuse links and special files before treating a path as a saved copy."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise WorkflowError(f"expected a regular file, not a link or special file: {path}")
+
+
+def _copy_file_atomically(source: Path, destination: Path, *, replace: bool) -> None:
+    """Publish a complete copy, leaving existing data intact on copy failure."""
+    _require_regular_file(source)
+    descriptor, name = tempfile.mkstemp(
+        prefix=f".{destination.name}.copy-", dir=destination.parent
+    )
+    os.close(descriptor)
+    temporary = Path(name)
+    try:
+        shutil.copy2(source, temporary, follow_symlinks=False)
+        _require_regular_file(temporary)
+        if replace:
+            if destination.exists() or destination.is_symlink():
+                _require_regular_file(destination)
+            os.replace(temporary, destination)
+        else:
+            try:
+                # Same-directory hard linking publishes without clobbering a
+                # first backup completed by another writer in the meantime.
+                os.link(temporary, destination)
+            except FileExistsError:
+                _require_regular_file(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def validate_ibss_additional_plans(value: object, mode: str) -> tuple[str, ...]:
@@ -45,19 +90,22 @@ def validate_ibss_additional_plans(value: object, mode: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-DEFAULT_BOOT_FIRMWARE = (
-    "RestoreLogo", "ANE", "AOP", "AVE", "Ap,SecurePageTableMonitor",
-    "GFX", "ISP", "PMP", "SIO", "WCHFirmwareUpdater", "SEP",
-)
+def validate_ibec_additional_plans(value: object) -> tuple[str, ...]:
+    """Validate the normal-boot iBEC plans the profile selected.
 
-
-def validate_boot_firmware(value: object) -> tuple[str, ...]:
-    """A missing peripheral is an error unless the profile explicitly omits it."""
+    Same fail-closed rule as the iBSS list. A plan belongs here only when
+    boot_artifacts.py may apply it to the normal-boot iBEC and nowhere else.
+    """
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise WorkflowError("Liter8 context has an invalid boot firmware list")
-    if (set(value) - set(DEFAULT_BOOT_FIRMWARE) or len(value) != len(set(value))
-            or not {"RestoreLogo", "SEP"} <= set(value)):
-        raise WorkflowError("Liter8 context has unsupported, repeated or missing boot firmware")
+        raise WorkflowError("Liter8 context has an invalid normal iBEC plan list")
+    allowed = {"ibec-allow-duplicate-trust-cache"}
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise WorkflowError(
+            f"Liter8 context selects unsupported normal iBEC plans: {', '.join(unknown)}"
+        )
+    if len(value) != len(set(value)):
+        raise WorkflowError("Liter8 context repeats a normal iBEC plan")
     return tuple(value)
 
 
@@ -74,14 +122,16 @@ class Context:
     build: str = ""
     normal_ibss_additional_plans: tuple[str, ...] = ()
     restore_ibss_additional_plans: tuple[str, ...] = ()
-    boot_firmware_components: tuple[str, ...] = DEFAULT_BOOT_FIRMWARE
-    normal_trust_cache: str = "RestoreTrustCache"
+    normal_ibec_additional_plans: tuple[str, ...] = ()
+    preserve_im4p_compression: bool = False
+    normal_boot_static_trust_cache: bool = False
+    optional_passthrough_firmware: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls) -> "Context":
         context_path = required_environment_path("LITER8_CONTEXT")
         document = json.loads(context_path.read_text())
-        if document.get("schema") != 3:
+        if document.get("schema") != 2:
             raise WorkflowError(f"unsupported Liter8 context schema: {document.get('schema')}")
 
         # Boot policy is required context, even when its arrays are empty. A
@@ -96,11 +146,22 @@ class Context:
         restore_plans = validate_ibss_additional_plans(
             boot_plan.get("restoreIBSSAdditionalPlans"), "restore"
         )
-
-        firmware = validate_boot_firmware(boot_plan.get("firmwareComponents"))
-        trust_cache = boot_plan.get("normalTrustCache")
-        if not isinstance(trust_cache, str) or trust_cache not in {"RestoreTrustCache", "StaticTrustCache"}:
-            raise WorkflowError("Liter8 context has an invalid normal trust cache")
+        ibec_plans = validate_ibec_additional_plans(boot_plan.get("normalIBECAdditionalPlans"))
+        preserve_compression = boot_plan.get("preservesIM4PCompression")
+        if not isinstance(preserve_compression, bool):
+            raise WorkflowError("Liter8 context boot plan has no IM4P compression policy")
+        static_trust_cache = boot_plan.get("normalBootUsesStaticTrustCache")
+        if not isinstance(static_trust_cache, bool):
+            raise WorkflowError("Liter8 context boot plan has no normal-boot trust cache policy")
+        # Which passthrough firmware this board may legitimately lack. Required
+        # for the same reason as the arrays above: an absent key means an old
+        # launcher wrote this file, not that every image is optional. The empty
+        # case is the normal one and makes the whole set mandatory.
+        optional_firmware = boot_plan.get("optionalPassthroughFirmware")
+        if not isinstance(optional_firmware, list) or not all(
+            isinstance(name, str) for name in optional_firmware
+        ):
+            raise WorkflowError("Liter8 context boot plan has no optional firmware policy")
 
         work = Path.cwd().resolve()
         source = Path(document["sourceRoot"]).resolve()
@@ -118,12 +179,16 @@ class Context:
             build=str(document.get("build", "")),
             normal_ibss_additional_plans=normal_plans,
             restore_ibss_additional_plans=restore_plans,
-            boot_firmware_components=firmware,
-            normal_trust_cache=trust_cache,
+            normal_ibec_additional_plans=ibec_plans,
+            preserve_im4p_compression=preserve_compression,
+            normal_boot_static_trust_cache=static_trust_cache,
+            optional_passthrough_firmware=frozenset(optional_firmware),
         )
 
     def component(self, name: str, *, in_cfw: bool = False) -> Path:
         """Resolve a semantic manifest component below its trusted tree."""
+        if in_cfw:
+            self._check_cfw_path()
         try:
             relative = self.components[name]
         except KeyError as error:
@@ -147,7 +212,10 @@ class Context:
 
     def prepare_cfw(self) -> None:
         """Create a writable, copy-on-write clone of the extracted IPSW."""
+        self._check_cfw_path()
         marker = self.cfw / ".copy-complete"
+        if marker.is_symlink():
+            raise WorkflowError(f"CFW completion marker must not be a symbolic link: {marker}")
         if marker.is_file():
             try:
                 recorded = json.loads(marker.read_text())
@@ -201,17 +269,25 @@ class Context:
                 shutil.rmtree(staging)
         print(f"[*] CFW clone ready in {time.monotonic() - started:.2f}s", flush=True)
 
+    def _check_cfw_path(self) -> None:
+        if self.cfw.is_symlink():
+            raise WorkflowError(f"CFW directory must not be a symbolic link: {self.cfw}")
+
     def backup(self, path: Path) -> Path:
         """Keep the pristine container used for repeatable extract/repack."""
+        if path.exists() or path.is_symlink():
+            _require_regular_file(path)
         backup = path.with_name(path.name + ".bak")
-        if not backup.exists():
-            shutil.copy2(path, backup)
+        if backup.exists() or backup.is_symlink():
+            _require_regular_file(backup)
+        else:
+            _copy_file_atomically(path, backup, replace=False)
         return backup
 
     def reset_to_pristine(self, path: Path) -> Path:
         """Restore a component from its first-run backup before repatching."""
         backup = self.backup(path)
-        shutil.copy2(backup, path)
+        _copy_file_atomically(backup, path, replace=True)
         return backup
 
     def extract_im4p(self, source: Path, output: Path) -> None:
@@ -221,7 +297,10 @@ class Context:
 
     def repack_im4p(self, original: Path, payload: Path, output: Path) -> None:
         print(f"[*] repacking IM4P payload: {output.name}", flush=True)
-        run([self.liter8, "im4p", "repack", original, payload, output])
+        command = [self.liter8, "im4p", "repack", original, payload, output]
+        if self.preserve_im4p_compression:
+            command.append("--preserve-compression")
+        run(command)
 
     def apply(
         self,
@@ -257,6 +336,8 @@ class Context:
             command = [self.liter8, "apply", component, plan, target, temporary_path]
             if temporary_records_path is not None:
                 command.extend(["--records-out", temporary_records_path])
+            if self.preserve_im4p_compression:
+                command.append("--preserve-compression")
             run(command)
             os.replace(temporary_path, target)
             if temporary_records_path is not None:
@@ -283,6 +364,58 @@ def required_environment_path(name: str) -> Path:
     if not value:
         raise WorkflowError(f"{name} was not supplied by the Liter8 launcher")
     return Path(value).expanduser().resolve()
+
+
+def _can_execute(executable: str) -> bool:
+    """Can this binary be launched at all on this host?
+
+    Only the spawn is judged. The exit status is ignored because a tool is free
+    to fail on no real arguments, and `ldid` prints its banner and exits 1. An
+    exec failure raises OSError, and a dyld failure kills the child with a
+    signal rather than letting it exit, which is a negative return code.
+    """
+    try:
+        result = subprocess.run(
+            [executable, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+    except OSError:
+        return False
+    except subprocess.TimeoutExpired:
+        return True
+    return result.returncode >= 0
+
+
+def runnable_tool(*names: str) -> str | None:
+    """First of `names` on PATH that this host can actually execute.
+
+    Presence is not enough, and `shutil.which` only reads the permission bit.
+    Liter8 puts its own tools/ ahead of PATH for both the Python helpers and
+    the device scripts, and the bundled gtar and sshpass are x86_64, so on an
+    Apple Silicon host without Rosetta a plain lookup returns a binary that
+    then dies with "Bad CPU type in executable". A Homebrew copy can also stop
+    loading after its dependencies are upgraded. Mirrors
+    `HostTool.locate(requiringRunnable:)` so a preflight report and the
+    workflow agree on which binary will run.
+
+    Names are tried in order across every directory before the next name, which
+    keeps an operator's own `ldid` ahead of the bundled `ldid_macosx_arm64`.
+    """
+    directories = [
+        directory
+        for directory in os.environ.get("PATH", os.defpath).split(os.pathsep)
+        if directory
+    ]
+    directories = list(dict.fromkeys(directories + list(HOMEBREW_BINARY_DIRECTORIES)))
+    for name in names:
+        for directory in directories:
+            candidate = shutil.which(name, path=directory)
+            if candidate and _can_execute(candidate):
+                return candidate
+    return None
 
 
 def run(

@@ -25,15 +25,45 @@ Commands have deliberately narrow device states:
   its one pairing identity when the no-content-protection profile cannot
   persist the corresponding system-keychain row. The Dropbear
   payload also supplies the minimal System `/bin/sh`, `ls` and `cat`; the shell
-  is required by both root logins and the `com.jbboot` launchd-cache job. It
-  requires `fw bootstrap` to have created `/var/jb` first.
+  is required by both root logins and the `com.jbboot` launchd-cache job. The
+  same payload installs `/usr/libexec/sftp-server`, the path Dropbear has
+  compiled in for the `sftp` subsystem, which is what makes `sftp` and `scp`
+  work against a normally-booted device rather than only `ssh`. It
+  requires `fw bootstrap` to have created `/var/jb` first. Provisioning also
+  installs `/usr/local/bin/l8boot` (`boothelper/`), which that job runs every
+  boot: it links Dropbear's `/tmp/bin` and `/tmp/usr/bin` PATH entries into
+  `/var/jb`, and enables injection after SpringBoard is up when
+  `/var/jb/.lhook_autoenable` exists, which `fw finalize` creates.
 - `liter8 fw setup-shell` runs only after a normal boot and installs the root
   shell profiles on the writable Data volume.
 - `liter8 fw finalize` runs once after the first normal boot. It explicitly
   invokes the bootstrap through `/var/jb/bin/sh`, configures passwd databases
-  and shells, installs the root profile, performs the guarded one-time System
+  and shells, installs the root profile, installs the dpkg hook that re-signs
+  TweakInject dylibs ad-hoc (`tweaksign/`), performs the guarded one-time System
   application registration, restarts SpringBoard and verifies `com.jbboot`.
   It refuses registration when container applications already exist.
+- `liter8 fw tweaks` (iPad11,6 / 23H30, 23H128 or 23H131) runs after every normal boot, once
+  the UI is up and ElleKit is installed. It is the single post-boot step for
+  the iPad 8 fixes described below, and refuses any other device or build.
+  The 23H131 entry is experimental and has host verification only; see
+  [its preparation record](../docs/runs/IPAD8_J171AAP_23H131.md).
+
+Provisioning also installs the os_log reader as `/var/root/oslog`. A normally
+booted device has no `/usr/bin/log`, so this is the only way to read what a
+booted Liter8 device is logging:
+
+```sh
+liter8/tools/logdev --info --debug
+liter8/tools/logdev -p wifid
+```
+
+It goes in root's home on the Data volume because that is the only writable
+location once the device has booted; the System volume is sealed read-only.
+The binary is the pinned `payloads/oslog` resource and carries Apple's private
+logging entitlements, which `logd` checks before it opens a stream, so it is
+compared byte for byte after the transfer. Its provenance, its iOS 27 message
+layout fix and the reason it must not be re-signed with `codesign` are
+documented in `payloads/README.md`.
 
 Add `--check` to inspect the corresponding state without installing files.
 Device scripts retain `.orig` or `.prev` copies when replacing boot-critical
@@ -57,6 +87,29 @@ and converts only that exact failure to success. Successful evaluations, all
 other policies, and all other errors pass through unchanged. Consequently,
 this profile retains the explicit Trust decision but cannot provide genuine
 SEP-backed passcode proof; removing the marker disables this fallback too.
+
+`wifid` weak-loads `/usr/lib/l8wifi.dylib`. Without SEP the system keychain
+cannot retain the generic-password record that carries a Wi-Fi network
+password, so the device forgets it on the next boot and a password-protected
+network has to be typed again. The dylib keeps that one record in a file on
+the Data volume instead, at
+`/private/var/preferences/SystemConfiguration/com.liter8.wifi-passwords.plist`.
+
+It is active only while the root-owned `/usr/lib/.liter8-wifi-credentials`
+marker exists, and only inside `wifid`. It interposes the four `SecItem`
+operations for exactly one class of item: service `AirPort`, class
+`kSecClassGenericPassword`. Every other service, every other item class, and
+every request that does not match pass through to the real implementation, as
+does every request made by any process other than `wifid`. A record's
+system-keychain selection is part of its identity, so it is kept in the store
+key along with the account. An update that names a new account moves the
+record to it, and a change onto an account that already holds a record is
+refused rather than overwriting that record.
+
+The stored password is not encrypted: the file is protected only by Unix mode
+`0600`, the same tradeoff the pairing fallback already makes for the
+lockdownd RSA key. Removing the marker from SSHRD returns the loaded dylib to
+complete pass-through behavior.
 
 `coreauthd` also weak-loads `/usr/lib/l8coreauth.dylib`. On the SEP-less boot
 path ACM can return an empty DTO ratchet-state `NSData` without an error;
@@ -86,6 +139,72 @@ password items named `Remote Pairing Identity` or `Remote Pairing Paired Peer`
 into the daemon's writable `com.apple.remotepairing` preferences domain. Copy,
 update, and delete fall back to that bounded store only when the same System
 marker and process guard match. Other keychain access is unchanged.
+
+## iPad 8 fixes: one list, one installer
+
+Every iPad 8 (iPad11,6 / 23H30) fix that lives under `/var/jb` is named in
+`tweaks.list`: the ElleKit tweaks with their filters, their switches, the
+helpers the post-boot activation runs, and the read-only diagnostics. It was
+measured on that device only, and `l8excport` and `l8icons` check only the
+process, so the list is never applied to another device. ElleKit's loader,
+`l8localauth` and `l8persona` are not in it: the general `tweaks` provisioning
+step installs those for every profile, and the list only carries their
+switches.
+
+- `build_tweaks.sh` runs each component's `build.sh` (host self-tests included)
+  and stages exactly the listed files into `payload/fixes` with a hash
+  manifest. `fetch_payloads.sh fixes` calls it on request; it is not a default
+  step.
+- `sshrd_provision.sh fixes` (opt-in) installs every file from SSHRD with a
+  readback hash check; `verify` checks the list whenever `payload/fixes` was
+  built. It creates no switches: `fw tweaks` creates the default-on ones on its
+  first activation, because provisioning must leave `l8localauth` and
+  `l8persona` dormant.
+- `liter8 fw tweaks` (`liter8_tweaks.py activate`) rebuilds, re-syncs anything
+  whose hash differs over SSH, runs `lhookctl enable` for this boot session,
+  performs the per-boot and self-healing steps (Karing/Clash Mi grants, Marketplace
+  eligibility, device preferences, NewTerm/Sileo/TrollDecrypt adapters),
+  restarts only the daemons that must load their tweaks after the enable, and
+  resprings. `--check` reports without changing anything.
+- `liter8_tweaks.py enable|disable NAME` flips a switch; `restore-apps` and
+  `eligibility lock|unlock|restore` cover rollback.
+
+Switches are root-owned 0600 files `/var/jb/.liter8-NAME`; a tweak with a switch
+stays dormant without it.
+
+| Switch | Fix | Default |
+| --- | --- | --- |
+| none | `l8excport`: app exception-port guard (Facebook) | always |
+| none | `l8icons`: rootless app icons | always |
+| `localauth` | `l8localauth`: SEP-less passcode confirmations | on |
+| `persona` | `l8persona`: install-path persona fallback | on |
+| `files` | `l8files`: Files "On My iPad" | on |
+| `vpn` | `l8vpn`, separate per-boot Karing/Clash Mi grants and nehelper refresh with `localauth` | on |
+| `marketplace` | Marketplace eligibility answers | on |
+| `deviceprefs` | SRD banner flag, AirDrop Everyone without time limit | on |
+| `apps` | NewTerm login adapters, rootless Sileo signature, iCleaner proxy removal, TrollDecrypt launch signature | on |
+| `rootapps` | `l8rootapps`: iCleaner as root; restarts runningboardd | off |
+
+The app exception-port guard deserves a note, because it fixes a whole class of
+apps rather than one. The PPL trust-cache patch gives every binary trust level
+9, so the kernel treats App Store apps as platform code and applies the hardened
+exception-port policy to them. An app that installs a crash reporter with
+`EXCEPTION_DEFAULT` or `EXCEPTION_STATE_IDENTITY` is then killed with
+`EXC_GUARD` / `SET_EXCEPTION_BEHAVIOR` before `UIApplicationMain`; Facebook 581
+is the observed case. `excportfix/l8excport.dylib` has a `com.apple.UIKit`
+filter. It rebinds the four `*_set/swap_exception_ports` imports through the
+GOT, because code patching fails here and dyld ignores `__interpose` in
+dlopen'ed images, and swallows only the calls the kernel would refuse. The app's
+in-process crash reporter is then off and crashes reach ReportCrash; every other
+exception-port call is unchanged. `excportfix/build.sh test` runs the host test
+that loads the guard with `dlopen()`.
+
+Each component's README has its own evidence and limits: `excportfix`,
+`localauthfix`, `personafix`, `filesfix`, `vpnfix`, `rootappfix`,
+`marketplacefix`, `deviceprefs`, `appfix`, `trolldecryptfix`, and
+`launchdhook/SESSION_GUARD.md` for injection and icons.
+
+## Validation notes
 
 Exact-device validation completed PairSetup after an explicit Trust decision,
 then completed PairVerify on a second connection in the same boot without a

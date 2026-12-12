@@ -26,7 +26,13 @@ cd "$BASE"
 # it is resolved once here rather than spelled out at each call site.
 TOOLS="$BASE/../tools"
 
-STEPS="mounts ticket setup userland pairing screentime injection cache jbtools sileo resolv apps verify"
+# The unified-log reader. The staged runtime carries it beside the scripts,
+# as a symlink into the immutable resource directory. A run from the checkout
+# finds the committed copy one level up, beside the tools.
+OSLOG="$BASE/oslog"
+[ -f "$OSLOG" ] || OSLOG="$BASE/../payloads/oslog"
+
+STEPS="mounts ticket setup userland pairing wifi keychain truststore cellular screentime injection tweaks cache jbtools logging sileo resolv apps verify"
 
 usage() {
     echo "steps: $STEPS"
@@ -35,40 +41,65 @@ usage() {
     echo "  setup    patch Setup.app to skip unavailable first-run panes"
     echo "  userland patch and re-sign the SEP/activation daemons"
     echo "  pairing  install lockdownd, coreauthd companion guard and RemoteXPC repair"
+    echo "  wifi     keep Wi-Fi network passwords across reboots without SEP"
+    echo "  keychain software system keychain: securityd wraps keychain items"
+    echo "           with software class keys (marker-gated; see E04 notes)"
+    echo "  cellular unseal baseband calibration and stop CommCenter refusing a data context"
+    echo "           (only on a profile with a baseband; Wi-Fi-only boards such as j171aap skip it)"
     echo "  screentime make Setup's unavailable ScreenTime requests fail fast"
     echo "  injection install launchd hook plus icon grant, disabled for first boot"
+    echo "  tweaks   install the tweak loader and the TweakInject payloads"
     echo "  cache    deploy the launchd service cache (dropbear + jbboot + DDI watcher + watchdogd mitigation)"
     echo "  jbtools  install boot helpers and the iOS 27 uicache"
+    echo "  logging  install the os_log reader so the device's log can be read"
     echo "  sileo      install Sileo (from payload/, built by fetch_payloads.sh)"
     # TrollStore is not installed here. It goes on after first boot from a deb,
     # so it can be updated without another DFU trip. See COMMANDS.md.
     echo "  resolv   write /private/etc/resolv.conf so CLI DNS works"
     echo "  apps     copy the 50 removable system apps into /Applications"
     echo "  verify   check the end state"
+    echo "opt-in, never part of the default run:"
+    echo "  fixes    install the iPad 8 tweaks.list set into /var/jb (payload/fixes; see tweaks.list)"
     exit 0
 }
 
 CHECK_ONLY=0
+DEFAULT_RUN=0
 case "${1:-}" in
     --list|-h|--help) usage ;;
     --check) CHECK_ONLY=1; WANT="mounts verify" ;;
-    "") WANT="$STEPS" ;;
+    "") WANT="$STEPS"; DEFAULT_RUN=1 ;;
     *) WANT="mounts $* verify" ;;
 esac
 
 wants() { case " $WANT " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-# Prefer a native sshpass. The bundled one is x86_64, so it needs Rosetta
-# on Apple Silicon. See https://github.com/Xplo8E/Liter8/issues/2.
-SSHPASS=$(command -v sshpass || true)
-"$SSHPASS" -V >/dev/null 2>&1 || SSHPASS="$TOOLS/sshpass"
+# ssh's own askpass hook rather than sshpass, which races this dropbear's
+# password prompt and intermittently sends the wrong secret. The shim keeps the
+# `-p <password> ssh|scp ...` call shape, so the call sites below are unchanged.
+# Its header has the measurements.
+SSHPASS="$BASE/askpass-sshpass"
 # Prefer a native ldid. The bundled one is arm64 only, so it cannot run on an
 # Intel Mac. See https://github.com/Xplo8E/Liter8/issues/2.
 LDID="$TOOLS/ldid_macosx_arm64"
 "$LDID" -v 2>&1 | grep -q "Link Identity Editor" || LDID=$(command -v ldid || true)
-# The bundled gtar is x86_64, so it needs Rosetta on Apple Silicon.
-GTAR=$(command -v gtar || true)
-"$GTAR" --version >/dev/null 2>&1 || GTAR="$TOOLS/gtar"
+# The bundled gtar is x86_64, so it needs Rosetta on Apple Silicon. Liter8 also
+# puts tools/ first on PATH, so `command -v gtar` finds that same x86_64 copy
+# and falling back to "$TOOLS/gtar" lands on the binary that just failed. Walk
+# every directory for one that runs before accepting the bundled copy. The two
+# Homebrew prefixes come last because the inherited PATH may carry neither,
+# matching HostTool.homebrewBinaryDirectories.
+GTAR=""
+gtar_ifs=$IFS
+IFS=:
+for gtar_directory in $PATH /opt/homebrew/bin /usr/local/bin; do
+    [ -x "$gtar_directory/gtar" ] || continue
+    "$gtar_directory/gtar" --version >/dev/null 2>&1 || continue
+    GTAR="$gtar_directory/gtar"
+    break
+done
+IFS=$gtar_ifs
+[ -n "$GTAR" ] || GTAR="$TOOLS/gtar"
 # Allow the device's ECDSA key and AES-CTR cipher without dropping SSH defaults.
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=25 -o HostKeyAlgorithms=+ecdsa-sha2-nistp521 -o Ciphers=+aes128-ctr -p 2222"
 DEV="root@localhost"
@@ -87,6 +118,27 @@ ok()   { printf '    [+] %s\n' "$1"; }
 skip() { printf '    [=] %s\n' "$1"; }
 die()  { printf '    [!] %s\n' "$1"; exit 1; }
 
+# Whether this board has a modem, from the exact firmware profile
+# (DeviceWorkflowProfile.hasBaseband). The cellular step fixes CommCenter's
+# baseband calibration and data context. A Wi-Fi-only board (j171aap) has
+# neither to fix, and the CommCenter resolver was written for the iOS 27
+# iPhone builds, so there the step is left out of the default run, refused
+# when named, and not expected by verify.
+HAS_BASEBAND=${LITER8_HAS_BASEBAND:?Liter8 did not provide the reviewed baseband policy}
+case "$HAS_BASEBAND" in
+    0|1) ;;
+    *) die "LITER8_HAS_BASEBAND must be 0 or 1, not $HAS_BASEBAND" ;;
+esac
+if [ "$HAS_BASEBAND" = 0 ] && wants cellular; then
+    [ "$DEFAULT_RUN" = 1 ] \
+        || die "this firmware profile has no baseband; the cellular step does not apply"
+    no_cellular=
+    for step in $WANT; do
+        [ "$step" = cellular ] || no_cellular="$no_cellular $step"
+    done
+    WANT=${no_cellular# }
+fi
+
 # SSHRD's old Dropbear occasionally rejects a valid password when the workflow
 # opens several connections back-to-back. Buffer each attempt independently so
 # a partial failed read cannot be concatenated with the successful retry.
@@ -97,8 +149,11 @@ sh_dev() {
     while [ "$_L8_SSH_TRY" -le "$SSH_ATTEMPTS" ]; do
         : > "$_L8_SSH_OUT"
         : > "$_L8_SSH_ERR"
+        # The SSH ramdisk shell runs with umask 0000, so every directory a
+        # step creates implicitly would come out world-writable (777). Set the
+        # usual 022 here rather than trusting each mkdir to chmod.
         # shellcheck disable=SC2086  # $SSHOPT is an option LIST and must word-split
-        if timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" "$@" \
+        if timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" "umask 022;" "$@" \
                 > "$_L8_SSH_OUT" 2> "$_L8_SSH_ERR"; then
             cat "$_L8_SSH_OUT"
             rm -f "$_L8_SSH_OUT" "$_L8_SSH_ERR"
@@ -130,7 +185,7 @@ must_dev() {
     _out=$(sh_dev "$1" 2>&1) || true
     if ! printf '%s' "$_out" | grep -q DONE_OK; then
         printf '%s\n' "$_out" | sed 's/^/        /'
-        die "${2:-device step failed}"
+        die "${2:-device step failed: $1}"
     fi
     printf '%s' "$_out" | grep -v DONE_OK | sed 's/^/        /' || true
 }
@@ -144,7 +199,7 @@ put() {
     while :; do
         : > "$_L8_PUT_ERR"
         # shellcheck disable=SC2086  # same: $SSHOPT must word-split
-        if timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" "cat > $2" \
+        if timeout 900 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" "umask 022; cat > $2" \
                 < "$1" 2> "$_L8_PUT_ERR"; then
             rm -f "$_L8_PUT_ERR"
             break
@@ -172,10 +227,11 @@ stop_owned_iproxy() {
 
 # ---------------------------------------------------------------- preflight
 say "preflight"
-# -x passes for an arm64 binary on an Intel Mac, so run each one instead. These
-# fail far into provisioning otherwise, with only "Bad CPU type in executable".
-"$SSHPASS" -V >/dev/null 2>&1 \
-    || die "sshpass at $SSHPASS cannot run on this host; brew install sshpass"
+# -x passes for an arm64 binary on an Intel Mac, so the native helpers below are
+# run rather than just tested. They fail far into provisioning otherwise, with
+# only "Bad CPU type in executable". askpass-sshpass is a /bin/sh script with no
+# architecture to get wrong, so -x is the whole check for it.
+[ -x "$SSHPASS" ] || die "missing $SSHPASS"
 "$LDID" -v 2>&1 | grep -q "Link Identity Editor" \
     || die "ldid at $LDID cannot run on this host; brew install ldid-procursus"
 "$GTAR" --version >/dev/null 2>&1 \
@@ -196,20 +252,24 @@ ok "device is in SSHRD"
 
 # ------------------------------------------------------------------ mounts
 say "mounts"
+# Preboot holds the restore-bound APTicket extracted by the ticket step below. The ramdisk
+# mounts only System and Data on its own, so searching an unmounted /mnt6 would otherwise
+# look like a missing ticket. The ticket step requires exactly one matching image.
+# Preboot's partition number differs by device (disk1s6 on n104, disk1s5 on j171aap,
+# where disk1s6 is Update), so select it by its APFS role. /mnt6 stays the mountpoint.
 mkdir -p payload/.work
 sh_dev '/usr/sbin/ioreg -r -c AppleAPFSVolume -l' > payload/.work/apfs-volumes.txt \
     || die "could not read APFS volume roles"
 preboot_device=$(python3 apfs_role.py Preboot < payload/.work/apfs-volumes.txt) \
-    || die "could not identify Preboot"
-# APFS numbering differs between devices: disk1s6 is Update on j171aap.
-# Keep the legacy /mnt6 mountpoint, but select its device by its actual role.
-sh_dev "/bin/mkdir -p /mnt6 && { /sbin/mount | /usr/bin/grep -q '^$preboot_device on /mnt6 ' || { \
-    /sbin/umount /mnt6 2>/dev/null; \
-    /sbin/mount_apfs -o rdonly '$preboot_device' /mnt6; }; }" \
-    || die "could not mount the identified Preboot volume"
-# Preboot holds the restore-bound APTicket extracted by the ticket step below. The ramdisk
-# mounts only System and Data on its own, so searching an unmounted /mnt6 would otherwise
-# look like a missing ticket. The ticket step requires exactly one matching image.
+    || die "could not identify the Preboot volume"
+must_dev "
+mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
+/sbin/mount | /usr/bin/grep -q '^$preboot_device on /mnt6 ' || {
+    /sbin/umount /mnt6 2>/dev/null
+    /sbin/mount_apfs -o rdonly '$preboot_device' /mnt6 || { echo 'could not mount Preboot'; exit 1; }
+}
+echo DONE_OK
+" "could not mount the Preboot volume"
 must_dev '
 mkdir -p /mnt1 /mnt2 /mnt6 2>/dev/null
 /sbin/mount_apfs /dev/disk1s1 /mnt1 2>/dev/null
@@ -231,9 +291,8 @@ sh_dev "mkdir -p $STAGE" >/dev/null
 if wants ticket && [ "$CHECK_ONLY" = 0 ]; then
     say "restore-bound APTicket"
     mkdir -p payload/.work
-    sh_dev '/usr/bin/find /mnt6 -type f -name sep-firmware.img4' \
-        > payload/.work/sep-paths.txt || die "could not search Preboot for SEP firmware"
-    sep_paths=$(tr -d '\r' < payload/.work/sep-paths.txt)
+    sep_paths=$(sh_dev '/usr/bin/find /mnt6 -type f -name sep-firmware.img4 2>/dev/null' \
+        | tr -d '\r')
     sep_count=$(printf '%s\n' "$sep_paths" | sed '/^$/d' | wc -l | tr -d ' ')
     [ "$sep_count" = 1 ] \
         || die "expected one sep-firmware.img4 in Preboot, found $sep_count"
@@ -441,6 +500,94 @@ echo DONE_OK
     ok "l8coreauth.dylib deployed and read back ($C_WANT)"
 }
 
+deploy_wifi_library() {
+    W_LOCAL=payload/l8wifi.dylib
+    # Sealed System volume on purpose: see the comment in userland_fixups.py.
+    W_DEVICE=/mnt1/usr/lib/l8wifi.dylib
+    W_STAGED=$W_DEVICE.liter8-new
+    W_READBACK=payload/.work/userland/l8wifi.readback
+    mkdir -p payload/.work/userland
+
+    [ -f "$W_LOCAL" ] || die "missing $W_LOCAL; run fetch_payloads.sh wifi"
+    codesign -v "$W_LOCAL" || die "l8wifi.dylib has an invalid CodeDirectory"
+    W_WANT=$(shasum -a 256 "$W_LOCAL" | awk '{print $1}')
+    put "$W_LOCAL" "$W_STAGED"
+    must_dev "
+[ -f '$W_DEVICE' ] && [ ! -f '$W_DEVICE.orig' ] && cp '$W_DEVICE' '$W_DEVICE.orig'
+chmod 0755 '$W_STAGED'
+mv -f '$W_STAGED' '$W_DEVICE'
+echo DONE_OK
+" "could not activate l8wifi.dylib"
+    sh_dev "/bin/cat '$W_DEVICE'" > "$W_READBACK" \
+        || die "could not read back l8wifi.dylib"
+    W_GOT=$(shasum -a 256 "$W_READBACK" | awk '{print $1}')
+    [ "$W_GOT" = "$W_WANT" ] || die "l8wifi.dylib readback hash mismatch"
+    ok "l8wifi.dylib deployed and read back ($W_WANT)"
+}
+
+retire_wifi_library() {
+    # Remove a previously deployed l8wifi fallback (dylib, marker, patched
+    # wifid restored from .orig if present) so AirPort SecItem writes reach
+    # securityd and the keychain path owns them.
+    must_dev "
+rm -f /mnt1/usr/lib/l8wifi.dylib /mnt1/usr/lib/.liter8-wifi-credentials
+if [ -f /mnt1/usr/sbin/wifid.orig ]; then
+  cp /mnt1/usr/sbin/wifid.orig /mnt1/usr/sbin/wifid
+  chmod 0755 /mnt1/usr/sbin/wifid
+fi
+ls -la /mnt1/usr/lib/l8wifi.dylib 2>/dev/null || echo L8WIFI-GONE
+echo DONE_OK
+" "could not retire the l8wifi fallback"
+    ok "l8wifi fallback retired (keychain owns AirPort credentials)"
+}
+
+# The shim is inert without this marker, so a device whose Wi-Fi misbehaves is
+# recovered by deleting one file from SSHRD rather than by restoring a
+# re-signed binary. It sits beside the dylib on the System volume.
+enable_wifi_credentials() {
+    W_MARKER=/mnt1/usr/lib/.liter8-wifi-credentials
+    must_dev "
+: > '$W_MARKER.new'
+chmod 0600 '$W_MARKER.new'
+mv -f '$W_MARKER.new' '$W_MARKER'
+echo DONE_OK
+" "could not enable the AirPort credential shim marker"
+    ok "wifid AirPort credential fallback enabled by scoped marker"
+}
+
+# The os_log reader. It goes on the Data volume, in root's home directory,
+# because that is the only writable location on a normally booted device: the
+# System volume is sealed read-only once the device has booted, and /var/root
+# is where the host-side log reader looks for it. The binary carries Apple's
+# private logging entitlements, and logd checks the caller's entitlements
+# before it will open a stream, so the copy has to arrive byte for byte.
+deploy_oslog() {
+    O_LOCAL="$OSLOG"
+    O_DEVICE=/mnt2/root/oslog
+    O_STAGED=$O_DEVICE.liter8-new
+    O_READBACK=payload/.work/oslog.readback
+    mkdir -p payload/.work
+
+    [ -f "$O_LOCAL" ] || die "missing $O_LOCAL; it is a Liter8 resource beside the scripts or in payloads/"
+    O_WANT=$(shasum -a 256 "$O_LOCAL" | awk '{print $1}')
+    put "$O_LOCAL" "$O_STAGED"
+    must_dev "
+chmod 0755 '$O_STAGED'
+mv -f '$O_STAGED' '$O_DEVICE'
+echo DONE_OK
+" "could not activate oslog"
+    sh_dev "/bin/cat '$O_DEVICE'" > "$O_READBACK" \
+        || die "could not read back oslog"
+    O_GOT=$(shasum -a 256 "$O_READBACK" | awk '{print $1}')
+    [ "$O_GOT" = "$O_WANT" ] || die "oslog readback hash mismatch"
+    # The signature is written by ldid, whose CodeDirectory does not carry the
+    # ad-hoc flag that the host codesign insists on. The entitlement blob is
+    # what logd reads, so that is what has to survive the transfer.
+    "$LDID" -e "$O_READBACK" 2>/dev/null | grep -q com.apple.private.logging.stream \
+        || die "oslog readback lost its logging entitlements"
+    ok "oslog ($O_WANT)"
+}
+
 enable_pairing_fallback() {
     P_DIR=/mnt2/root/Library/Lockdown
     P_MARKER=$P_DIR/.liter8-pairing-fallback
@@ -456,6 +603,45 @@ mv -f '$R_MARKER.new' '$R_MARKER'
 echo DONE_OK
 " "could not enable the marker-gated pairing fallback"
     ok "lockdownd and RemoteXPC fallbacks enabled by scoped markers"
+}
+
+deploy_fdr_library() {
+    F_LOCAL=payload/l8fdr.dylib
+    # Sealed System volume on purpose: see the comment in userland_fixups.py.
+    F_DEVICE=/mnt1/usr/lib/l8fdr.dylib
+    F_STAGED=$F_DEVICE.liter8-new
+    F_READBACK=payload/.work/userland/l8fdr.readback
+    mkdir -p payload/.work/userland
+
+    [ -f "$F_LOCAL" ] || die "missing $F_LOCAL; run fetch_payloads.sh cellular"
+    codesign -v "$F_LOCAL" || die "l8fdr.dylib has an invalid CodeDirectory"
+    F_WANT=$(shasum -a 256 "$F_LOCAL" | awk '{print $1}')
+    put "$F_LOCAL" "$F_STAGED"
+    must_dev "
+[ -f '$F_DEVICE' ] && [ ! -f '$F_DEVICE.orig' ] && cp '$F_DEVICE' '$F_DEVICE.orig'
+chmod 0755 '$F_STAGED'
+mv -f '$F_STAGED' '$F_DEVICE'
+echo DONE_OK
+" "could not activate l8fdr.dylib"
+    sh_dev "/bin/cat '$F_DEVICE'" > "$F_READBACK" \
+        || die "could not read back l8fdr.dylib"
+    F_GOT=$(shasum -a 256 "$F_READBACK" | awk '{print $1}')
+    [ "$F_GOT" = "$F_WANT" ] || die "l8fdr.dylib readback hash mismatch"
+    ok "l8fdr.dylib deployed and read back ($F_WANT)"
+}
+
+# The dylib is inert without this marker, so a boot where CommCenter misbehaves
+# is recovered by deleting one file from SSHRD rather than by restoring a 40 MB
+# re-signed binary.
+enable_fdr_bypass() {
+    F_MARKER=/mnt1/usr/lib/.liter8-fdr-sik-bypass
+    must_dev "
+: > '$F_MARKER.new'
+chmod 0600 '$F_MARKER.new'
+mv -f '$F_MARKER.new' '$F_MARKER'
+echo DONE_OK
+" "could not enable the FDR sik bypass marker"
+    ok "CommCenter FDR sik bypass enabled by scoped marker"
 }
 
 deploy_userland_daemon() {
@@ -475,6 +661,12 @@ deploy_userland_daemon() {
             ;;
         remotepairingdeviced)
             U_DEVICE=/mnt1/usr/libexec/remotepairingdeviced
+            ;;
+        wifid)
+            U_DEVICE=/mnt1/usr/sbin/wifid
+            ;;
+        CommCenter)
+            U_DEVICE=/mnt1/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter
             ;;
         *)
             die "unsupported userland daemon: $U_NAME"
@@ -509,6 +701,349 @@ if wants pairing && [ "$CHECK_ONLY" = 0 ]; then
         deploy_userland_daemon "$U_NAME"
     done
     enable_pairing_fallback
+fi
+
+# ------------------------------------------------------------------- wifi
+# Without SEP the system keychain cannot retain the generic-password record
+# that carries a Wi-Fi network password, so the device forgets it on the next
+# boot and a password-protected network has to be typed again. The dylib keeps
+# that one record in a file on Data instead, and only while the marker is
+# present.
+#
+# The shim stores the password unencrypted, protected only by Unix mode 0600.
+# That is an explicit security tradeoff of the experimental SEP-less system,
+# and the same one the pairing fallback already makes for the lockdownd RSA
+# key.
+if wants wifi && [ "$CHECK_ONLY" = 0 ]; then
+    if wants keychain; then
+        # The keychain path supersedes the l8wifi side store: wifid's hooks
+        # would keep AirPort SecItem writes out of securityd, so the real
+        # keychain never sees them. Retire the fallback instead of enabling
+        # both (the PR body: "l8wifi is hereby retired").
+        say "AirPort credential fallback (retired: superseded by the keychain)"
+        retire_wifi_library
+    else
+        say "AirPort credential fallback"
+        deploy_wifi_library
+        deploy_userland_daemon wifid
+        enable_wifi_credentials
+    fi
+fi
+
+# ---------------------------------------------------------------- keychain
+# The software system keychain: securityd gets a dyld interposer that wraps
+# and unwraps keychain items with software class keys (marker-gated). The
+# master key persists on Data so items survive reboots. See
+# docs/aks-research/E04 and the research story document.
+deploy_keychain_library() {
+    K_LOCAL=payload/l8keychain.dylib
+    K_DEVICE=/mnt1/usr/lib/l8keychain.dylib
+    K_STAGED=$K_DEVICE.liter8-new
+    K_READBACK=payload/.work/userland/l8keychain.readback
+    mkdir -p payload/.work/userland
+
+    [ -f "$K_LOCAL" ] || die "missing $K_LOCAL; run fetch_payloads.sh keychain"
+    codesign -v "$K_LOCAL" || die "l8keychain.dylib has an invalid CodeDirectory"
+    K_WANT=$(shasum -a 256 "$K_LOCAL" | awk '{print $1}')
+    put "$K_LOCAL" "$K_STAGED"
+    must_dev "
+chmod 0755 '$K_STAGED'
+mv -f '$K_STAGED' '$K_DEVICE'
+echo DONE_OK
+" "could not activate l8keychain.dylib"
+    sh_dev "/bin/cat '$K_DEVICE'" > "$K_READBACK" \
+        || die "could not read back l8keychain.dylib"
+    K_GOT=$(shasum -a 256 "$K_READBACK" | awk '{print $1}')
+    [ "$K_GOT" = "$K_WANT" ] || die "l8keychain.dylib readback hash mismatch"
+    ok "l8keychain.dylib deployed and read back ($K_WANT)"
+}
+
+# securityd runs as _securityd, not root, and the shim inside it trusts only a
+# master owned by root or by its own euid with no group or other bits. A root
+# owned 0600 master is therefore unreadable to it: every wrap falls back to the
+# real AKS path, and securityd deletes those items as corrupt on the first read
+# after a reboot. That is how a fresh 24B156 install lost its Wi-Fi password.
+# The uid is read from the target's own passwd rather than written down, so a
+# firmware that renumbers the account is still handled.
+securityd_uid() {
+    sh_dev 'cat /mnt1/private/etc/passwd' 2>/dev/null | tr -d '\r' \
+        | sed -n 's/^_securityd:[^:]*:\([0-9][0-9]*\):.*/\1/p' | head -n 1
+}
+
+# The master as the shim's load_master_locked() would judge it, with one
+# stricter rule: provisioning writes exactly -rw-------, so that is what is
+# required. $1 is the securityd uid.
+keychain_master_state() {
+    sh_dev "M=/mnt2/Keychains/l8keychain.master U='$1'"'
+if [ -L "$M" ]; then echo "MISMATCH (symlink: the shim opens the master with O_NOFOLLOW, so securityd cannot use it)"; exit 0; fi
+if [ ! -f "$M" ]; then echo MISSING; exit 0; fi
+set -- $(ls -ln "$M")
+case "$1" in -rw-------*) ;; *) echo "MISMATCH (mode $1, must be -rw-------; fw provision repairs this)"; exit 0 ;; esac
+[ "$3" = "$U" ] || { echo "MISMATCH (owner uid $3, but securityd runs as uid $U and cannot read it; fw provision repairs this)"; exit 0; }
+[ "$5" = 32 ] || { echo "MISMATCH (size $5, must be 32; not repaired automatically, since replacing it orphans what it wraps)"; exit 0; }
+echo OK' | tr -d '\r'
+}
+
+# The SSH ramdisk has no chown on PATH (/usr/bin:/bin:/tmp/bin:...:/binpack/bin)
+# but does carry /usr/sbin/chown. A bare `chown` failed silently while the
+# device script still printed DONE_OK, which is how a root-owned master and a
+# never-checked marker owner shipped. Every chown below names this path and
+# aborts the device script if it fails.
+RAMDISK_CHOWN=/usr/sbin/chown
+
+create_keychain_master() {
+    # /private/var on the device is the Data-volume ROOT (= /mnt2), so the
+    # shim's /private/var/Keychains/... is /mnt2/Keychains/... - the previous
+    # /mnt2/var/Keychains path was a double-var and the shim never saw it.
+    K_MASTER=/mnt2/Keychains/l8keychain.master
+    K_UID=$(securityd_uid)
+    [ -n "$K_UID" ] || die "could not read the _securityd uid from /mnt1/private/etc/passwd"
+    # An existing master keeps its bytes and only has its owner and mode
+    # repaired, so the items it already wraps stay readable. A master of the
+    # wrong size is not regenerated here: keychain_master_state fails it, and
+    # replacing it silently would orphan whatever it wraps.
+    #
+    # Ownership copies stock: keychain-2.db and its directory are
+    # _securityd:wheel, and a freshly restored 24B156 already carries the
+    # directory as 64:0 0755. It is only created and owned here when it does
+    # not exist yet. A root-owned one, which a bare mkdir would leave, would
+    # stop securityd creating keychain-2.db at all; an existing one is left
+    # exactly as the restore made it.
+    must_dev "
+[ -x $RAMDISK_CHOWN ] || { echo 'no $RAMDISK_CHOWN on this ramdisk'; exit 1; }
+if [ ! -d /mnt2/Keychains ]; then
+  mkdir /mnt2/Keychains || exit 1
+  $RAMDISK_CHOWN $K_UID:0 /mnt2/Keychains || exit 1
+  chmod 0755 /mnt2/Keychains || exit 1
+fi
+if [ ! -s '$K_MASTER' ]; then
+  dd if=/dev/urandom of='$K_MASTER.new' bs=32 count=1 2>/dev/null || exit 1
+  chmod 0600 '$K_MASTER.new' || exit 1
+  $RAMDISK_CHOWN $K_UID:0 '$K_MASTER.new' || exit 1
+  mv -f '$K_MASTER.new' '$K_MASTER' || exit 1
+fi
+$RAMDISK_CHOWN $K_UID:0 '$K_MASTER' || exit 1
+chmod 0600 '$K_MASTER' || exit 1
+echo DONE_OK
+" "could not create the l8keychain master key"
+    K_STATE=$(keychain_master_state "$K_UID")
+    [ "$K_STATE" = OK ] || die "l8keychain master key is not usable by securityd: $K_STATE"
+    ok "l8keychain master key owned by _securityd:wheel (uid $K_UID), 0600, 32 bytes"
+}
+
+create_keychain_marker() {
+    # The shim's shim_enabled() requires one of these markers; without it the
+    # weak-loaded interposer stays inert on a fresh device.
+    K_MARKER=/mnt1/usr/lib/.liter8-keychain
+    must_dev "
+touch '$K_MARKER' || exit 1
+$RAMDISK_CHOWN 0:0 '$K_MARKER' || exit 1
+chmod 0600 '$K_MARKER' || exit 1
+ls -la '$K_MARKER'
+echo DONE_OK
+" "could not create the l8keychain enable marker"
+    ok "l8keychain enable marker present (root 0600)"
+}
+
+# securityd is patched with LC_LOAD_WEAK_DYLIB for /usr/lib/l8keychain.dylib
+# (the same structural edit launchdhook/patch_launchd.py applies to the other
+# shim consumers), then re-signed preserving Apple's identity and
+# entitlements. The pristine binary is preserved as keybagd.orig-style
+# .orig for rollback.
+patch_securityd_for_keychain() {
+    S_NAME=securityd
+    S_DEVICE=/mnt1/usr/libexec/securityd
+    S_DIR=payload/.work/userland
+    S_PRISTINE=$S_DIR/$S_NAME.pristine
+    S_PATCHED=$S_DIR/$S_NAME.patched
+    mkdir -p "$S_DIR"
+
+    sh_dev "if [ -f '$S_DEVICE.orig' ]; then /bin/cat '$S_DEVICE.orig'; else /bin/cat '$S_DEVICE'; fi" \
+        > "$S_PRISTINE" || die "could not read pristine securityd"
+    [ -s "$S_PRISTINE" ] || die "pristine securityd is empty"
+
+    python3 launchdhook/patch_launchd.py "$S_PRISTINE" \
+        -o "$S_PATCHED" --path /usr/lib/l8keychain.dylib --apply \
+        || die "could not append the weak l8keychain load command"
+
+    # Re-sign preserving Apple's identity and entitlements.
+    IDENT=$(/usr/bin/codesign -d --verbose=4 "$S_PRISTINE" 2>&1 | sed -n 's/^Identifier=//p' | head -1)
+    [ -n "$IDENT" ] || die "codesign did not report securityd's identifier"
+    /usr/bin/codesign -d --entitlements "$S_DIR/securityd.entitlements" --xml "$S_PRISTINE" >/dev/null 2>&1 \
+        || die "could not read securityd entitlements"
+    "$LDID" -I"$IDENT" -S"$S_DIR/securityd.entitlements" -Cadhoc "$S_PATCHED" \
+        || die "could not re-sign patched securityd"
+    /usr/bin/codesign -v "$S_PATCHED" >/dev/null 2>&1 \
+        || die "patched securityd signature verification failed"
+
+    S_STAGED=$S_DEVICE.liter8-new
+    S_WANT=$(shasum -a 256 "$S_PATCHED" | awk '{print $1}')
+    put "$S_PATCHED" "$S_STAGED"
+    must_dev "
+[ -f '$S_DEVICE.orig' ] || cp '$S_DEVICE' '$S_DEVICE.orig'
+chmod 0755 '$S_STAGED'
+mv -f '$S_STAGED' '$S_DEVICE'
+echo DONE_OK
+" "could not activate patched securityd"
+    sh_dev "/bin/cat '$S_DEVICE'" > "$S_DIR/securityd.readback" \
+        || die "could not read back securityd"
+    S_GOT=$(shasum -a 256 "$S_DIR/securityd.readback" | awk '{print $1}')
+    [ "$S_GOT" = "$S_WANT" ] || die "securityd readback hash mismatch"
+    ok "securityd patched, deployed and read back ($S_WANT)"
+}
+if wants keychain && [ "$CHECK_ONLY" = 0 ]; then
+    say "software system keychain"
+    deploy_keychain_library
+    patch_securityd_for_keychain
+    create_keychain_master
+    create_keychain_marker
+fi
+
+# ------------------------------------------------------------ trust store
+# The user-domain trust store: trustd refuses to create its user- and
+# admin-domain stores when os_variant_uses_ephemeral_storage("com.apple.security")
+# answers true (it logs "variant does not allow file writes" once, then every
+# trust_store_* op on those domains fails -26276 for the process lifetime),
+# and the DT SEP workaround that keeps this boot alive makes the flag
+# globally true. The result: every .mobileconfig carrying a certificate rolls
+# back with "The certificate could not be imported". The l8trustd interposer
+# flips that one answer inside trustd only, and trustd then builds
+# /private/var/protected/trustd/private/TrustStore.sqlite3 as on any
+# persistent-storage device. Delivery is the securityd/l8keychain precedent,
+# not a tweak: trustd is in lhook's compiled-in kHardDeny list, so TweakInject
+# can never load into it and provision appends the weak load instead.
+deploy_truststore_library() {
+    T_LOCAL=payload/l8trustd.dylib
+    T_DEVICE=/mnt1/usr/lib/l8trustd.dylib
+    T_STAGED=$T_DEVICE.liter8-new
+    T_READBACK=payload/.work/userland/l8trustd.readback
+    mkdir -p payload/.work/userland
+
+    [ -f "$T_LOCAL" ] || die "missing $T_LOCAL; run fetch_payloads.sh truststore"
+    codesign -v "$T_LOCAL" || die "l8trustd.dylib has an invalid CodeDirectory"
+    T_WANT=$(shasum -a 256 "$T_LOCAL" | awk '{print $1}')
+    put "$T_LOCAL" "$T_STAGED"
+    must_dev "
+chmod 0755 '$T_STAGED'
+mv -f '$T_STAGED' '$T_DEVICE'
+echo DONE_OK
+" "could not activate l8trustd.dylib"
+    sh_dev "/bin/cat '$T_DEVICE'" > "$T_READBACK" \
+        || die "could not read back l8trustd.dylib"
+    T_GOT=$(shasum -a 256 "$T_READBACK" | awk '{print $1}')
+    [ "$T_GOT" = "$T_WANT" ] || die "l8trustd.dylib readback hash mismatch"
+    ok "l8trustd.dylib deployed and read back ($T_WANT)"
+}
+
+# trustd is patched with LC_LOAD_WEAK_DYLIB for /usr/lib/l8trustd.dylib (the
+# same structural edit launchdhook/patch_launchd.py applies to the other shim
+# consumers), then re-signed preserving Apple's identity and entitlements.
+# The pristine binary is preserved trustd.orig-style for rollback.
+patch_trustd_for_truststore() {
+    T_NAME=trustd
+    T_DEVICE=/mnt1/usr/libexec/trustd
+    T_DIR=payload/.work/userland
+    T_PRISTINE=$T_DIR/$T_NAME.pristine
+    T_PATCHED=$T_DIR/$T_NAME.patched
+    mkdir -p "$T_DIR"
+
+    sh_dev "if [ -f '$T_DEVICE.orig' ]; then /bin/cat '$T_DEVICE.orig'; else /bin/cat '$T_DEVICE'; fi" \
+        > "$T_PRISTINE" || die "could not read pristine trustd"
+    [ -s "$T_PRISTINE" ] || die "pristine trustd is empty"
+
+    python3 launchdhook/patch_launchd.py "$T_PRISTINE" \
+        -o "$T_PATCHED" --path /usr/lib/l8trustd.dylib --apply \
+        || die "could not append the weak l8trustd load command"
+
+    # Re-sign preserving Apple's identity and entitlements.
+    IDENT=$(/usr/bin/codesign -d --verbose=4 "$T_PRISTINE" 2>&1 | sed -n 's/^Identifier=//p' | head -1)
+    [ -n "$IDENT" ] || die "codesign did not report trustd's identifier"
+    /usr/bin/codesign -d --entitlements "$T_DIR/trustd.entitlements" --xml "$T_PRISTINE" >/dev/null 2>&1 \
+        || die "could not read trustd entitlements"
+    "$LDID" -I"$IDENT" -S"$T_DIR/trustd.entitlements" -Cadhoc "$T_PATCHED" \
+        || die "could not re-sign patched trustd"
+    /usr/bin/codesign -v "$T_PATCHED" >/dev/null 2>&1 \
+        || die "patched trustd signature verification failed"
+
+    T_STAGED=$T_DEVICE.liter8-new
+    T_WANT=$(shasum -a 256 "$T_PATCHED" | awk '{print $1}')
+    put "$T_PATCHED" "$T_STAGED"
+    # The backup must exist, complete, before the active binary is replaced.
+    # A partway cp (the System volume ran out of space mid-copy, say) leaves
+    # a truncated .orig that every later provision unconditionally treats as
+    # the pristine: re-provisioning would patch from garbage and the rollback
+    # would be garbage too. The backup is staged to .orig.part and verified
+    # against the live binary by hash on the HOST - the ramdisk is not
+    # trusted to carry a hashing tool, and two empty strings compare equal -
+    # and only a verified backup is published as .orig. The swap itself runs
+    # as a separate transaction that requires .orig to exist first; a
+    # failure anywhere leaves the staged patch inert next to the untouched
+    # daemon and a harmless .orig.part the next run overwrites.
+    if [ -z "$(sh_dev "[ -f '$T_DEVICE.orig' ] && echo present" | tr -d '\r')" ]; then
+        must_dev "cp '$T_DEVICE' '$T_DEVICE.orig.part' || exit 1" \
+            "could not stage the trustd backup"
+        sh_dev "/bin/cat '$T_DEVICE'" > "$T_DIR/trustd.live.readback" \
+            || die "could not read the live trustd for the backup check"
+        sh_dev "/bin/cat '$T_DEVICE.orig.part'" > "$T_DIR/trustd.orig.readback" \
+            || die "could not read back the staged trustd backup"
+        T_LIVE_WANT=$(shasum -a 256 "$T_DIR/trustd.live.readback" | awk '{print $1}')
+        T_BACKUP_GOT=$(shasum -a 256 "$T_DIR/trustd.orig.readback" | awk '{print $1}')
+        [ "$T_BACKUP_GOT" = "$T_LIVE_WANT" ] \
+            || die "trustd backup does not match the live binary ($T_BACKUP_GOT vs $T_LIVE_WANT); nothing was replaced"
+        must_dev "mv '$T_DEVICE.orig.part' '$T_DEVICE.orig' || exit 1" \
+            "could not publish the verified trustd backup"
+        ok "trustd backup created and verified ($T_LIVE_WANT)"
+    fi
+    must_dev "
+[ -f '$T_DEVICE.orig' ] || exit 1
+chmod 0755 '$T_STAGED'
+mv -f '$T_STAGED' '$T_DEVICE'
+echo DONE_OK
+" "could not activate patched trustd (no verified backup in place; the original was left alone)"
+    sh_dev "/bin/cat '$T_DEVICE'" > "$T_DIR/trustd.readback" \
+        || die "could not read back trustd"
+    T_GOT=$(shasum -a 256 "$T_DIR/trustd.readback" | awk '{print $1}')
+    [ "$T_GOT" = "$T_WANT" ] || die "trustd readback hash mismatch"
+    ok "trustd patched, deployed and read back ($T_WANT)"
+}
+
+create_truststore_marker() {
+    # l8trustd's marker_enabled() requires this marker; without it the
+    # weak-loaded interposer stays inert on a fresh device.
+    T_MARKER=/mnt1/usr/lib/.liter8-trustd
+    must_dev "
+touch '$T_MARKER' || exit 1
+$RAMDISK_CHOWN 0:0 '$T_MARKER' || exit 1
+chmod 0600 '$T_MARKER' || exit 1
+ls -la '$T_MARKER'
+echo DONE_OK
+" "could not create the l8trustd enable marker"
+    ok "l8trustd enable marker present (root 0600)"
+}
+
+if wants truststore && [ "$CHECK_ONLY" = 0 ]; then
+    say "user-domain trust store"
+    deploy_truststore_library
+    patch_trustd_for_truststore
+    create_truststore_marker
+fi
+
+# -------------------------------------------------------------- cellular
+# Baseband calibration is sealed to an AP identity key this device cannot
+# reproduce, so CommCenter cannot unseal it from FactoryData and the modem comes
+# up without calibration. The dylib reaches libFDR's own "ignore sik
+# verification" path inside CommCenter only.
+#
+# CommCenter also gets a semantic instruction patch so canActivateDataSettings
+# stops refusing a cellular data context because the device has no real
+# activation record, which is what leaves IMS without a PDN and voice without
+# VoLTE. Both are applied by userland_fixups.py in one re-sign. See
+# docs/design/BASEBAND_AND_CELLULAR.md.
+if wants cellular && [ "$CHECK_ONLY" = 0 ]; then
+    say "baseband calibration FDR bypass"
+    deploy_fdr_library
+    deploy_userland_daemon CommCenter
+    enable_fdr_bypass
 fi
 
 # ------------------------------------------------------------- ScreenTime
@@ -552,24 +1087,46 @@ fi
 # --------------------------------------------------------------- injection
 if wants injection && [ "$CHECK_ONLY" = 0 ]; then
     say "launchd injection bootstrap"
+    # launchd.hooked-legacy is deliberately absent on a build whose launchd has
+    # under 48 bytes of load-command slack, because the previous 48-byte hook
+    # path could never have fitted there and so is not a state to recognise.
+    # fetch_payloads.sh skips it on exactly that condition; requiring it here
+    # would move the same abort one stage later.
     for required in payload/launchd.orig payload/launchd.hooked \
-                    payload/lhook.dylib payload/systemhook.dylib payload/sbextissue \
+                    payload/lhook.dylib payload/systemhook.dylib payload/sbextissue payload/lhookctl \
                     launchdhook/lhook.deny; do
         [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh injection"
     done
 
     stock_sha=$(shasum -a 256 payload/launchd.orig | awk '{print $1}')
     hooked_sha=$(shasum -a 256 payload/launchd.hooked | awk '{print $1}')
+    # An unset legacy hash can never equal a real one, so the recognition case
+    # below simply never fires where no legacy image exists.
+    legacy_sha=
+    [ -f payload/launchd.hooked-legacy ] \
+        && legacy_sha=$(shasum -a 256 payload/launchd.hooked-legacy | awk '{print $1}')
     hook_sha=$(shasum -a 256 payload/lhook.dylib | awk '{print $1}')
     systemhook_sha=$(shasum -a 256 payload/systemhook.dylib | awk '{print $1}')
     sbextissue_sha=$(shasum -a 256 payload/sbextissue | awk '{print $1}')
+    lhookctl_sha=$(shasum -a 256 payload/lhookctl | awk '{print $1}')
     [ "$stock_sha" = "$LAUNCHD_SHA" ] \
         || die "payload/launchd.orig does not match the selected firmware profile"
     python3 launchdhook/verify_diff.py payload/launchd.orig payload/launchd.hooked >/dev/null \
         || die "launchd payload byte-diff verification failed"
     codesign -v payload/launchd.hooked \
         || die "launchd payload code-slot verification failed"
-    for binary in payload/lhook.dylib payload/systemhook.dylib payload/sbextissue; do
+    # The previous-path image is never installed, only recognised, so it is
+    # verified by the same rules before its hash is allowed to mean anything.
+    if [ -n "$legacy_sha" ]; then
+        python3 launchdhook/verify_diff.py payload/launchd.orig payload/launchd.hooked-legacy \
+            /usr/lib/lhook.dylib >/dev/null \
+            || die "previous-path launchd byte-diff verification failed"
+        codesign -v payload/launchd.hooked-legacy \
+            || die "previous-path launchd code-slot verification failed"
+        [ "$legacy_sha" != "$hooked_sha" ] \
+            || die "the two hook paths hash identically; the path change is not in effect"
+    fi
+    for binary in payload/lhook.dylib payload/systemhook.dylib payload/sbextissue payload/lhookctl; do
         codesign -v "$binary" || die "$binary signature verification failed"
         [ -z "$("$LDID" -e "$binary")" ] \
             || die "$binary unexpectedly carries entitlements"
@@ -585,12 +1142,21 @@ if wants injection && [ "$CHECK_ONLY" = 0 ]; then
     sh_dev 'cat /mnt1/sbin/launchd' > payload/.work/launchd.ondevice \
         || die "could not read on-device /sbin/launchd"
     current_sha=$(shasum -a 256 payload/.work/launchd.ondevice | awk '{print $1}')
+    # hooked-legacy is a device this repo hooked before the load command moved
+    # from /usr/lib/lhook.dylib to /usr/lib/lhook. It is an image this script
+    # built and verified above, so it is as known a state as the other two, and
+    # it is replaced the same way. Without this case every device provisioned by
+    # an older revision hit a hard die on its first upgrade, naming no cause and
+    # offering no recovery.
     case "$current_sha" in
         "$stock_sha") current_state=stock ;;
         "$hooked_sha") current_state=hooked ;;
-        *) die "on-device /sbin/launchd is neither reviewed stock nor reviewed hooked ($current_sha)" ;;
+        "$legacy_sha") current_state=hooked-legacy ;;
+        *) die "on-device /sbin/launchd is none of reviewed stock, reviewed hooked or the previous hook path ($current_sha)" ;;
     esac
     ok "on-device launchd is $current_state"
+    [ "$current_state" != hooked-legacy ] \
+        || ok "upgrading from the previous hook path; the inert /usr/lib/lhook.dylib is left in place"
 
     if sh_dev '[ -f /mnt1/sbin/launchd.bak ]'; then
         sh_dev 'cat /mnt1/sbin/launchd.bak' > payload/.work/launchd.bak.ondevice \
@@ -608,7 +1174,7 @@ if wants injection && [ "$CHECK_ONLY" = 0 ]; then
         || die "could not make launchd backup executable"
     ok "exact stock backup preserved at /sbin/launchd.bak"
 
-    sh_dev 'mkdir -p /mnt1/usr/lib /mnt1/usr/local/bin /mnt2/jb/etc' \
+    sh_dev 'mkdir -p /mnt1/usr/lib /mnt1/usr/local/bin /mnt2/jb/etc /mnt2/jb/usr/bin' \
         || die "could not create injection directories"
     must_dev '
 if [ -f /mnt1/usr/lib/lhook ] && [ ! -f /mnt1/usr/lib/lhook.orig ]; then
@@ -629,11 +1195,15 @@ echo DONE_OK
     put payload/lhook.dylib /mnt1/usr/lib/lhook.usbl8r-new
     put payload/systemhook.dylib /mnt1/usr/lib/systemhook.dylib.usbl8r-new
     put payload/sbextissue /mnt1/usr/local/bin/sbextissue.usbl8r-new
+    put payload/lhookctl /mnt2/jb/usr/bin/lhookctl.new
     put launchdhook/lhook.deny /mnt2/jb/etc/lhook.deny.new
     sh_dev 'cat /mnt1/sbin/launchd.usbl8r-new' > payload/.work/launchd.staged
     sh_dev 'cat /mnt1/usr/lib/lhook.usbl8r-new' > payload/.work/lhook.staged
     sh_dev 'cat /mnt1/usr/lib/systemhook.dylib.usbl8r-new' > payload/.work/systemhook.staged
     sh_dev 'cat /mnt1/usr/local/bin/sbextissue.usbl8r-new' > payload/.work/sbextissue.staged
+    sh_dev 'cat /mnt2/jb/usr/bin/lhookctl.new' > payload/.work/lhookctl.staged
+    [ "$(shasum -a 256 payload/.work/lhookctl.staged | awk '{print $1}')" = "$lhookctl_sha" ] \
+        || die "staged lhookctl hash mismatch; original is still active"
     [ "$(shasum -a 256 payload/.work/launchd.staged | awk '{print $1}')" = "$hooked_sha" ] \
         || die "staged launchd hash mismatch; original is still active"
     [ "$(shasum -a 256 payload/.work/lhook.staged | awk '{print $1}')" = "$hook_sha" ] \
@@ -646,6 +1216,8 @@ echo DONE_OK
 chmod 0755 /mnt1/sbin/launchd.usbl8r-new /mnt1/usr/lib/lhook.usbl8r-new
 chmod 0755 /mnt1/usr/lib/systemhook.dylib.usbl8r-new /mnt1/usr/local/bin/sbextissue.usbl8r-new
 chmod 0644 /mnt2/jb/etc/lhook.deny.new
+chmod 0755 /mnt2/jb/usr/bin/lhookctl.new
+mv -f /mnt2/jb/usr/bin/lhookctl.new /mnt2/jb/usr/bin/lhookctl
 mv -f /mnt1/sbin/launchd.usbl8r-new /mnt1/sbin/launchd
 mv -f /mnt1/usr/lib/lhook.usbl8r-new /mnt1/usr/lib/lhook
 mv -f /mnt1/usr/lib/systemhook.dylib.usbl8r-new /mnt1/usr/lib/systemhook.dylib
@@ -662,6 +1234,9 @@ echo DONE_OK
     sh_dev 'cat /mnt1/usr/lib/lhook' > payload/.work/lhook.readback
     sh_dev 'cat /mnt1/usr/lib/systemhook.dylib' > payload/.work/systemhook.readback
     sh_dev 'cat /mnt1/usr/local/bin/sbextissue' > payload/.work/sbextissue.readback
+    sh_dev 'cat /mnt2/jb/usr/bin/lhookctl' > payload/.work/lhookctl.readback
+    [ "$(shasum -a 256 payload/.work/lhookctl.readback | awk '{print $1}')" = "$lhookctl_sha" ] \
+        || die "lhookctl readback hash mismatch"
     [ "$(shasum -a 256 payload/.work/launchd.readback | awk '{print $1}')" = "$hooked_sha" ] \
         || die "launchd readback hash mismatch"
     [ "$(shasum -a 256 payload/.work/launchd.bak.readback | awk '{print $1}')" = "$stock_sha" ] \
@@ -673,6 +1248,344 @@ echo DONE_OK
     [ "$(shasum -a 256 payload/.work/sbextissue.readback | awk '{print $1}')" = "$sbextissue_sha" ] \
         || die "sbextissue readback hash mismatch"
     ok "installed launch hook and icon grant payload; first-boot injection is disabled"
+fi
+
+# ------------------------------------------------------------------ tweaks
+# What lhook dlopens, and what the loader then loads. Separate from injection
+# because it is all Data-volume content: it can be reinstalled without touching
+# /sbin/launchd, and a failure here cannot affect booting.
+#
+# Installing this changes no behaviour on its own. Injection still needs
+# lhookctl enable for the current boot session, and l8localauth stays dormant
+# until the root-owned /var/jb/.liter8-localauth marker exists. Two separate
+# switches, neither of which this step touches.
+#
+# local:device:mode:package-form, declared here rather than inside the step
+# because the verification at the bottom of this script reads the same table.
+# Two copies drifted: one listed the mode and the other did not check it.
+#
+# libinjector lands twice: at the canonical path it names internally, and at the
+# loader path lhook dlopens. Two copies rather than a symlink because nothing
+# else in these scripts creates one, so ln is not a tool the ramdisk is known to
+# have, and a copy is hash-verifiable.
+#
+# The fourth field is what ElleKit's own deb puts at that path, because
+# finalize.sh installs that deb on a booted device and its dpkg -i replaces
+# some of them. Verification has to accept both forms: requiring the
+# bytes and mode provisioning wrote reported a correctly finalized device
+# MISMATCH, and re-provisioning then overwrote package-owned files, after which
+# the next finalize saw ellekit registered and never put them back.
+#
+#   pkg=<member>      the package ships a regular file; this is its tar member
+#   pkglink=<member>  the package ships a symlink resolving to that member
+#   -                 not in the package, so only the provisioned form is valid
+#
+# Taken from the package: ar x, then tar tvf on data.tar.xz. The two ellekit/
+# dylibs are its own unsigned 0644 copies and TweakLoader.dylib is a symlink to
+# ellekit/libinjector.dylib. The mode is not re-checked for those three: dpkg
+# owns them after finalize and this script is not the authority on them.
+TWEAK_SET="
+payload/tweaks/libinjector.dylib:/mnt2/jb/usr/lib/ellekit/libinjector.dylib:0755:pkg=./var/jb/usr/lib/ellekit/libinjector.dylib
+payload/tweaks/libinjector.dylib:/mnt2/jb/usr/lib/TweakLoader.dylib:0755:pkglink=./var/jb/usr/lib/ellekit/libinjector.dylib
+payload/tweaks/MobileSafety.dylib:/mnt2/jb/usr/lib/ellekit/MobileSafety.dylib:0755:pkg=./var/jb/usr/lib/ellekit/MobileSafety.dylib
+payload/tweaks/LICENSE:/mnt2/jb/usr/share/doc/ellekit/LICENSE:0644:pkg=./var/jb/usr/share/doc/ellekit/LICENSE
+payload/tweaks/TweakInject/l8localauth.dylib:/mnt2/jb/usr/lib/TweakInject/l8localauth.dylib:0755:-
+payload/tweaks/TweakInject/l8localauth.plist:/mnt2/jb/usr/lib/TweakInject/l8localauth.plist:0644:-
+payload/tweaks/TweakInject/l8persona.dylib:/mnt2/jb/usr/lib/TweakInject/l8persona.dylib:0755:-
+payload/tweaks/TweakInject/l8persona.plist:/mnt2/jb/usr/lib/TweakInject/l8persona.plist:0644:-
+"
+
+# Split one table entry into tweak_src/tweak_dst/tweak_mode/tweak_pkg. Written
+# once because four colon-separated fields parsed inline three times is where
+# the install and verify copies drifted apart in the first place.
+tweak_fields() {
+    tweak_src=${1%%:*}
+    _rest=${1#*:}
+    tweak_dst=${_rest%%:*}
+    _rest=${_rest#*:}
+    tweak_mode=${_rest%%:*}
+    tweak_pkg=${_rest#*:}
+}
+
+# How much of the set the host built, decided once so this step and the
+# verification at the bottom cannot disagree about what "nothing built" means.
+TWEAK_PAYLOAD=complete
+tweak_any=0
+for entry in $TWEAK_SET; do
+    if [ -f "${entry%%:*}" ]; then tweak_any=1; else TWEAK_PAYLOAD=partial; fi
+done
+[ "$tweak_any" = 1 ] || TWEAK_PAYLOAD=none
+
+# The deb is the oracle for the post-finalize form of the three paths dpkg owns,
+# so it has to be the pinned archive and not whatever is sitting in a mutable
+# work directory. Without this, replacing payload/tweaks/ellekit.deb made the
+# check agree with a device carrying the same replaced bytes. Same pin
+# fetch_payloads.sh verifies on download and finalize.sh verifies before
+# installing; checked here at the top because the comparison itself runs inside
+# a command substitution, where a die would only end the subshell.
+. ./ellekit.pin
+if [ -f payload/tweaks/ellekit.deb ]; then
+    ek_got=$(shasum -a 256 payload/tweaks/ellekit.deb | awk '{print $1}')
+    [ "$ek_got" = "$ELLEKIT_SHA" ] \
+        || die "payload/tweaks/ellekit.deb does not match the pinned digest; got $ek_got"
+fi
+
+# The package members the table refers to, deduplicated. Derived from TWEAK_SET
+# so the extraction below and the comparisons above cannot ask for different
+# files.
+tweak_pkg_members() {
+    for entry in $TWEAK_SET; do
+        case "${entry##*:}" in pkg=*|pkglink=*) echo "${entry##*=}" ;; esac
+    done | sort -u
+}
+
+# The mode ellekit.pin records for one device path, or nothing if the pin does
+# not describe it. Same table finalize.sh checks against, so the two scripts
+# cannot disagree about what the package ships.
+tweak_pkg_mode() {
+    for entry in $ELLEKIT_FILE_MODES; do
+        [ "${entry#*:}" = "$1" ] && { echo "${entry%%:*}"; return 0; }
+    done
+    return 0
+}
+
+# sha256 of one member of ElleKit's deb, extracted once and cached. Needed to
+# recognise the post-finalize form of the three paths dpkg owns. Prints nothing
+# when the deb is absent, which the callers treat as "cannot compare".
+tweak_pkg_hash() {
+    [ -f payload/tweaks/ellekit.deb ] || return 0
+    # Keyed on a marker written only after the extraction finished and every
+    # member was checked present. The directory's own existence was the key
+    # before, so an extraction interrupted after its mkdir left an empty
+    # directory that every later run took for a finished cache: this returned
+    # nothing, a correctly finalized device was reported MISMATCH, and
+    # `fw provision --check` refused to call the boot safe until someone deleted
+    # the directory by hand. Testing for the members instead is not enough
+    # either, because tar interrupted mid-member leaves a short file that exists.
+    # The marker carries the digest it was extracted from, not just its own
+    # existence. A persistent work directory survives a pin bump, so a marker
+    # that said only "finished" kept serving the previous package's members as
+    # the oracle and would have accepted a device still on the old layout.
+    if [ "$(cat payload/.work/ekpkg/.complete 2>/dev/null)" != "$ELLEKIT_SHA" ]; then
+        rm -rf payload/.work/ekpkg
+        mkdir -p payload/.work/ekpkg || return 0
+        # Named members only, for the reason fetch_payloads.sh gives: the full
+        # payload would also unpack symlinks pointing at absolute /var/jb paths
+        # that do not exist on a Mac, and a dangling one under device/ breaks
+        # the copytree in prepare_runtime.
+        # The member list comes from the same helper the check above uses, so a
+        # path added to the table cannot be verified against a file this never
+        # extracts.
+        # shellcheck disable=SC2046  # one tar argument per member, so it must split
+        ( cd payload/.work/ekpkg \
+            && ar x "$PWD/../../tweaks/ellekit.deb" \
+            && xz -dc data.tar.xz | tar xf - $(tweak_pkg_members) ) >/dev/null 2>&1 \
+            || return 0
+        for member in $(tweak_pkg_members); do
+            [ -f "payload/.work/ekpkg/$member" ] || return 0
+        done
+        printf '%s\n' "$ELLEKIT_SHA" > payload/.work/ekpkg/.complete
+    fi
+    [ -f "payload/.work/ekpkg/$1" ] || return 0
+    shasum -a 256 "payload/.work/ekpkg/$1" | awk '{print $1}'
+}
+
+# Which of the two valid layouts the device is in. finalize.sh installs
+# ElleKit's deb on a booted device, and its dpkg -i replaces three of the seven
+# paths with the package's own copies, TweakLoader.dylib among them as a
+# symlink. A symlink there is therefore the one observable that says dpkg has
+# been through, since provisioning only ever writes a regular file.
+#
+# Read from the device, not assumed: this is the post-finalize form the package
+# ships, and the transition itself has not been watched on hardware yet.
+#
+# ssh's status is checked before the answer is matched. This ended in a pipe
+# into tr, which exits 0 whatever sh_dev did, so an exhausted retry returned an
+# empty string: not `finalized`, so the install loop below took the provisioned
+# branch and overwrote the files dpkg owns.
+tweak_stage() {
+    ts_out=$(sh_dev '[ -L /mnt2/jb/usr/lib/TweakLoader.dylib ] && echo finalized || echo provisioned') \
+        || { echo unreadable; return; }
+    # Matched as substrings so a trailing carriage return needs no stripping.
+    case "$ts_out" in
+        *finalized*)   echo finalized ;;
+        *provisioned*) echo provisioned ;;
+        *)             echo unreadable ;;
+    esac
+}
+
+# Why the three tweak destinations are unacceptable, or nothing. lhook loads
+# whatever ends up under them into root processes, so a symlink or a directory
+# another account can write replaces a verified tweak.
+#
+# Shared with the verify step, which is the finding: this ran only on the
+# install path, so `--check` called a symlinked or mode-0777 TweakInject clean.
+# Absent is not a fault here; the per-entry content checks report that.
+tweak_dir_faults() {
+    td_out=$(sh_dev '
+for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit; do
+    if [ -L "$d" ]; then echo "symlink $d"; continue; fi
+    [ -e "$d" ] || continue
+    if [ ! -d "$d" ]; then echo "not a directory $d"; continue; fi
+    set -- $(ls -ldn "$d")
+    case "$1" in
+        ?????w*)    echo "group writable $d" ;;
+        ????????w*) echo "other writable $d" ;;
+    esac
+    [ "$3" = 0 ] || echo "owner uid $3 $d"
+done
+echo CHECKED_OK') || { echo "could not read the tweak destinations"; return; }
+    case "$td_out" in
+        *CHECKED_OK*) ;;
+        *) echo "could not read the tweak destinations"; return ;;
+    esac
+    printf '%s\n' "$td_out" | tr -d '\r' | grep -v CHECKED_OK || true
+}
+
+# Same policy the injection step applies to .lhook_enabled: a provision leaves
+# the device inert, so an armed marker from a previous run is set aside rather
+# than carried into a boot nobody asked to arm. Both tweaks read their own
+# marker, so both are set aside.
+#
+# Shared with the nothing-to-install path below, which is the case that made
+# this a function. Having it only on the install path meant a device that had
+# been provisioned before, revisited from a fresh work directory with no host
+# payload, kept whatever marker was already armed: the run reported no loader
+# installed while leaving a tweak live for the next boot.
+set_aside_tweak_markers() {
+    must_dev '
+for m in .liter8-localauth .liter8-persona; do
+    if [ -e "/mnt2/jb/$m" ]; then
+        mv -f "/mnt2/jb/$m" "/mnt2/jb/$m.pre-provision"
+    fi
+done
+echo DONE_OK
+' "could not set aside an existing tweak marker"
+}
+
+# Nothing built, rather than a bad build: fetch_payloads.sh skips the whole set
+# when ellekit.space is unreachable instead of ending a provision before
+# Dropbear is installed, so this skips to match. A set that is partly there is
+# a different thing and still stops the run below.
+if wants tweaks && [ "$CHECK_ONLY" = 0 ] && [ "$TWEAK_PAYLOAD" = none ]; then
+    say "tweak loader and TweakInject payloads"
+    skip "payload/tweaks absent; run ./fetch_payloads.sh tweaks with network"
+    # Nothing to install is not nothing to do. The device may already carry a
+    # loader and an armed marker from an earlier provision, so report what is
+    # actually there and leave the markers disarmed either way.
+    skip "installed loader: $(tweak_stage)"
+    set_aside_tweak_markers
+    skip "any armed tweak marker has been set aside; injection needs lhookctl enable"
+elif wants tweaks && [ "$CHECK_ONLY" = 0 ]; then
+    say "tweak loader and TweakInject payloads"
+    for entry in $TWEAK_SET; do
+        required=${entry%%:*}
+        [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh tweaks"
+    done
+
+    for binary in payload/tweaks/libinjector.dylib payload/tweaks/MobileSafety.dylib \
+                  payload/tweaks/TweakInject/l8localauth.dylib \
+                  payload/tweaks/TweakInject/l8persona.dylib; do
+        codesign -v "$binary" || die "$binary code-slot verification failed"
+        # ElleKit ships its dylibs at flags=0x0, which needs a trust cache this
+        # device does not have. fetch_payloads.sh re-signs them; assert it ran.
+        codesign -dv "$binary" 2>&1 | grep -q 'flags=0x2(adhoc)' \
+            || die "$binary is not ad-hoc signed"
+        [ -z "$("$LDID" -e "$binary")" ] \
+            || die "$binary unexpectedly carries entitlements"
+        archs=$(lipo -archs "$binary")
+        case " $archs " in *" arm64 "*)  ;; *) die "$binary is missing arm64"  ;; esac
+        case " $archs " in *" arm64e "*) ;; *) die "$binary is missing arm64e" ;; esac
+    done
+    for filter in payload/tweaks/TweakInject/*.plist; do
+        plutil -lint "$filter" >/dev/null || die "$filter does not lint"
+    done
+    ok "host payload verified: ad-hoc, both slices, no entitlements, filters lint"
+
+    mkdir -p payload/.work
+    # Real directories, not links to them. mkdir -p is happy with an existing
+    # symlink, and every upload and root readback then follows it: point
+    # TweakInject at /mnt1/usr/lib and the payloads land on the System volume
+    # while verification reads them back through the same link and says OK.
+    # Create, then judge with the same function verify uses. The link test is
+    # before mkdir -p, which is happy with an existing symlink; the fault check
+    # is after it, because mkdir keeps an existing directory's permissions.
+    must_dev '
+for d in /mnt2/jb/usr/lib/ellekit /mnt2/jb/usr/lib/TweakInject /mnt2/jb/usr/share/doc/ellekit; do
+    if [ -L "$d" ]; then echo "SYMLINK $d"; exit 1; fi
+    mkdir -p "$d" || exit 1
+done
+echo DONE_OK
+' "could not create a tweak destination directory"
+    tweak_dirs=$(tweak_dir_faults)
+    # Deliberately not repaired here: a directory another account could write
+    # may already hold a planted dylib, and fixing its mode would keep it. A run
+    # from before the umask fix leaves these 0777; check their contents, then
+    # chmod go-w them and rerun.
+    [ -z "$tweak_dirs" ] || {
+        printf '%s\n' "$tweak_dirs" | sed 's/^/        /'
+        die "a tweak destination is unsafe or could not be read (if a pre-umask-fix run made it 0777, check its contents, chmod go-w, rerun)"
+    }
+
+    # TWEAK_SET above is deliberately the minimum that makes injection work with
+    # no network and no dpkg: the injector, the safe-mode payload it names, and
+    # the two tweaks. Both tweaks are Objective-C method swizzles linking only
+    # Foundation, so none of it needs the hooking library.
+    #
+    # The hooking library, the substrate compatibility names and the dpkg record
+    # that lets a repo tweak declare Depends: mobilesubstrate all arrive when
+    # finalize.sh installs ElleKit's own deb on a booted device. They cannot come
+    # from here: the names have to be symlinks and ln is not a tool the ramdisk
+    # is known to have, and dpkg needs a booted bootstrap.
+    # After finalize, dpkg owns four of these eight. Writing our re-signed
+    # copies back over them puts unowned content under the package's name, turns
+    # the symlink the package wants at TweakLoader.dylib back into a regular
+    # file, and the next finalize sees ellekit registered so it never restores
+    # either. The four TweakInject payloads are ours and always install.
+    # Checked here rather than inside tweak_stage, where a die would only end
+    # the command substitution's subshell. The layout decides whether four paths
+    # are left to dpkg or overwritten, so a failed read stops the step.
+    TWEAK_AT=$(tweak_stage)
+    case "$TWEAK_AT" in
+        finalized|provisioned) ;;
+        *) die "could not read the tweak layout from the device" ;;
+    esac
+    [ "$TWEAK_AT" = finalized ] \
+        && skip "ellekit's deb is installed; the files it owns are left to dpkg"
+    # Before the first write, not after the last. Any failure in the loop below
+    # exits the script, so disarming afterwards left an armed marker over a
+    # half-replaced tweak set: the next lhookctl enable would activate whatever
+    # mixture of old and new files the run happened to stop at. The promise is
+    # that a provisioned device is inert, and that has to hold on the failure
+    # paths too.
+    set_aside_tweak_markers
+    for entry in $TWEAK_SET; do
+        tweak_fields "$entry"
+        src=$tweak_src
+        dst=$tweak_dst
+        mode=$tweak_mode
+        if [ "$TWEAK_AT" = finalized ] && [ "$tweak_pkg" != - ]; then
+            skip "/var/jb${dst#/mnt2/jb} (package owned)"
+            continue
+        fi
+        want=$(shasum -a 256 "$src" | awk '{print $1}')
+        # Unlinked first: put writes with `cat > $dst.new`, which follows a
+        # symlink already sitting there and would have root overwrite its
+        # target. Also clears a stale .new left by an interrupted run.
+        must_dev "rm -f '$dst.new' && echo DONE_OK" "could not clear $dst.new"
+        put "$src" "$dst.new"
+        sh_dev "cat '$dst.new'" > payload/.work/tweak.staged
+        [ "$(shasum -a 256 payload/.work/tweak.staged | awk '{print $1}')" = "$want" ] \
+            || die "staged $dst hash mismatch; nothing was activated"
+        must_dev "chmod $mode '$dst.new' && mv -f '$dst.new' '$dst' && echo DONE_OK" \
+            "could not install $dst"
+        sh_dev "cat '$dst'" > payload/.work/tweak.readback
+        [ "$(shasum -a 256 payload/.work/tweak.readback | awk '{print $1}')" = "$want" ] \
+            || die "$dst readback hash mismatch"
+        ok "/var/jb${dst#/mnt2/jb} ($mode)"
+    done
+
+    ok "loader in place; injection needs lhookctl enable, each tweak needs its marker"
 fi
 
 # ------------------------------------------------------------------- cache
@@ -741,7 +1654,7 @@ fi
 if wants jbtools && [ "$CHECK_ONLY" = 0 ]; then
     say "per-boot tools into System /usr/local and /var/jb"
     mkdir -p payload/.work
-    for required in boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch \
+    for required in boot/jbboot.sh spawnprobe/personaalloc ddiwatch/ddiwatch boothelper/l8boot \
                     photoforce/pfwatch photoforce/pfruntimeprobe payload/uicache; do
         [ -f "$required" ] || die "$required absent; run ./fetch_payloads.sh helpers"
     done
@@ -784,6 +1697,19 @@ mv -f /mnt2/jb/usr/bin/ddiwatch.usbl8r-new /mnt2/jb/usr/bin/ddiwatch
         || die "ddiwatch readback signature verification failed"
     ok "ddiwatch ($ddiwatch_sha)"
 
+    # System copy only: jbboot.sh runs it from the com.jbboot job, and launchd
+    # cannot exec anything under /var/jb.
+    l8boot_sha=$(shasum -a 256 boothelper/l8boot | awk '{print $1}')
+    put boothelper/l8boot /mnt1/usr/local/bin/l8boot.usbl8r-new
+    sh_dev 'chmod 755 /mnt1/usr/local/bin/l8boot.usbl8r-new && mv -f /mnt1/usr/local/bin/l8boot.usbl8r-new /mnt1/usr/local/bin/l8boot' \
+        || die "could not activate l8boot"
+    sh_dev '/bin/cat /mnt1/usr/local/bin/l8boot' > payload/.work/l8boot.readback
+    [ "$(shasum -a 256 payload/.work/l8boot.readback | awk '{print $1}')" = "$l8boot_sha" ] \
+        || die "l8boot readback hash mismatch"
+    codesign -v payload/.work/l8boot.readback \
+        || die "l8boot readback signature verification failed"
+    ok "l8boot ($l8boot_sha)"
+
     # Preserve the Procursus copy once, then install the iOS 27 transport. Package upgrades
     # can replace this file, so normal-boot verification checks its hash explicitly.
     sh_dev '[ ! -f /mnt2/jb/usr/bin/uicache ] || [ -f /mnt2/jb/usr/bin/uicache.stock.bak ] || cp /mnt2/jb/usr/bin/uicache /mnt2/jb/usr/bin/uicache.stock.bak' \
@@ -796,6 +1722,65 @@ mv -f /mnt2/jb/usr/bin/ddiwatch.usbl8r-new /mnt2/jb/usr/bin/ddiwatch
     sh_dev 'chmod 755 /mnt2/jb/usr/bin/uicache.usbl8r-new && mv -f /mnt2/jb/usr/bin/uicache.usbl8r-new /mnt2/jb/usr/bin/uicache' \
         || die "could not activate the iOS 27 uicache"
     ok "uicache (iOS 27 containerized registration)"
+fi
+
+# ------------------------------------------------------------------- fixes
+# The iPad 8 fixes list (tweaks.list): its ElleKit tweaks and filters
+# (Facebook's exception-port guard, icons, Files, VPN, iCleaner), the helpers
+# the per-boot activation runs, the diagnostics and the default switches.
+# Opt-in: measured on iPad11,6 / 23H30 only, and l8excport and l8icons carry no
+# device guard, so it is never part of the default run. `liter8 fw tweaks`
+# installs the same set over SSH after a normal boot; this step is for doing it
+# from SSHRD instead. They stay inert until ElleKit is loaded and lhookctl
+# enables injection.
+tweak_device_path() {
+    printf '/mnt2/jb/%s' "${1#/var/jb/}"
+}
+
+if wants fixes && [ "$CHECK_ONLY" = 0 ]; then
+    say "iPad 8 fixes (tweaks.list)"
+    T_DIR=payload/fixes
+    [ -s "$T_DIR/MANIFEST" ] && [ -f "$T_DIR/MARKERS" ] \
+        || die "missing $T_DIR/MANIFEST; run ./fetch_payloads.sh fixes"
+    mkdir -p payload/.work/fixes
+
+    # Check every staged file against the manifest before any device write.
+    T_DIRS=""
+    while read -r t_sha t_mode t_path t_staged <&3; do
+        [ -f "$T_DIR/$t_staged" ] || die "$T_DIR/$t_staged is missing"
+        [ "$(shasum -a 256 "$T_DIR/$t_staged" | awk '{print $1}')" = "$t_sha" ] \
+            || die "$T_DIR/$t_staged does not match its manifest hash"
+        T_DIRS="$T_DIRS '$(dirname "$(tweak_device_path "$t_path")")'"
+    done 3< "$T_DIR/MANIFEST"
+    must_dev "mkdir -p $T_DIRS && echo DONE_OK" "could not create the tweak directories"
+
+    # Same-directory staging, then one rename per file, then a hash readback.
+    while read -r t_sha t_mode t_path t_staged <&3; do
+        t_dev=$(tweak_device_path "$t_path")
+        put "$T_DIR/$t_staged" "$t_dev.liter8-new"
+        must_dev "
+chmod $t_mode '$t_dev.liter8-new'
+mv -f '$t_dev.liter8-new' '$t_dev'
+echo DONE_OK
+" "could not activate $t_path"
+        sh_dev "/bin/cat '$t_dev'" > payload/.work/fixes/readback \
+            || die "could not read back $t_path"
+        [ "$(shasum -a 256 payload/.work/fixes/readback | awk '{print $1}')" = "$t_sha" ] \
+            || die "$t_path readback hash mismatch"
+        ok "$t_path"
+    done 3< "$T_DIR/MANIFEST"
+
+    # No switches from SSHRD. Two of them arm l8localauth and l8persona, which
+    # the general tweaks step and verify require to be dormant until the
+    # device has booted, so `liter8 fw tweaks` creates the default switches on
+    # its first activation instead.
+    skip "switches are created by the first \`liter8 fw tweaks\` after boot"
+fi
+
+# ----------------------------------------------------------------- logging
+if wants logging && [ "$CHECK_ONLY" = 0 ]; then
+    say "os_log reader on the Data volume"
+    deploy_oslog
 fi
 
 # ----------------------------------------------------------------- bundles
@@ -892,22 +1877,35 @@ echo $n' | tr -d ' \r')
     if [ "$missing" = 0 ]; then
         skip "the system apps are already present ($have bundles), skipping the 659 MB copy"
     elif [ ! -d "$IPSW_ROOT/private/var/staged_system_apps" ]; then
-        skip "IPSW not mounted at $IPSW_ROOT; cannot source the apps"
+        skip "IPSW not mounted at $IPSW_ROOT; cannot source the apps (the decrypted rootfs must stay mounted until provision finishes)"
     else
         SRC="$IPSW_ROOT/private/var/staged_system_apps"
         TAR=payload/apps50.tar.gz
-        if [ ! -f "$TAR" ]; then
+        # Bound to the firmware it was built from, not just to its own
+        # existence. A work directory reused across builds kept a 659 MB archive
+        # of the previous firmware's system apps and streamed it onto
+        # /Applications, which is the wrong apps installed quietly. The reviewed
+        # stock launchd hash is the build fingerprint this script already has.
+        TAR_BUILD=payload/apps50.build
+        if [ ! -f "$TAR" ] || [ "$(cat "$TAR_BUILD" 2>/dev/null)" != "$LAUNCHD_SHA" ]; then
+            [ -f "$TAR" ] && ok "$TAR was built from another firmware; rebuilding"
+            rm -f "$TAR" "$TAR_BUILD"
             ok "building $TAR (659 MB, about a minute)"
             mkdir -p payload
             # -C "$SRC" . rather than a word-split $(ls): archives the whole
             # directory without relying on app names being space-free.
             # Entries come out as ./Calculator.app/..., which extracts correctly.
             "$GTAR" czf "$TAR" --owner=0 --group=80 --numeric-owner \
-                --no-xattrs --mode='g+w' -C "$SRC" .
+                --no-xattrs --mode='g+w' -C "$SRC" . \
+                || die "could not build $TAR"
+            # After the archive, so an interrupted build is not taken for a
+            # finished one on the next run.
+            printf '%s\n' "$LAUNCHD_SHA" > "$TAR_BUILD"
         fi
         ok "streaming $(du -h "$TAR" | cut -f1) to /Applications"
         timeout 1800 "$SSHPASS" -p "$PW" ssh $SSHOPT "$DEV" \
-            'cd /mnt1/Applications && tar xzf - --numeric-owner' < "$TAR"
+            'cd /mnt1/Applications && tar xzf - --numeric-owner' < "$TAR" \
+            || die "app archive extraction failed with status $?; /Applications may hold a partial copy"
         ok "extracted"
     fi
 fi
@@ -920,7 +1918,183 @@ FAIL=0
 note() {
     printf '    %-24s %s\n' "$1" "${2:-NO RESULT}"
     case "$2" in
-        ""|*ABSENT*|*MISSING*|*LOST*|*MISMATCH*|*UNREADABLE*|ENABLED) FAIL=1 ;;
+        ""|*ABSENT*|*MISSING*|*LOST*|*MISMATCH*|*UNREADABLE*|*UNSAFE*|*STALE*|*CHECK-FAILED*|ENABLED) FAIL=1 ;;
+    esac
+}
+
+# One dylib on the System volume: the local copy's hash against the copy on
+# the device, and the signature on the readback.
+verify_system_dylib() {
+    V_LABEL=$1
+    V_LOCAL=$2
+    V_DEVICE=$3
+    V_READBACK=payload/.work/verify.$(basename "$V_LOCAL")
+    if [ ! -f "$V_LOCAL" ]; then
+        note "$V_LABEL" "MISSING"
+        return
+    fi
+    V_WANT=$(shasum -a 256 "$V_LOCAL" | awk '{print $1}')
+    sh_dev "/bin/cat '$V_DEVICE'" > "$V_READBACK" 2>/dev/null || true
+    if [ -s "$V_READBACK" ] && \
+       [ "$(shasum -a 256 "$V_READBACK" | awk '{print $1}')" = "$V_WANT" ] && \
+       codesign -v "$V_READBACK" >/dev/null 2>&1; then
+        note "$V_LABEL" "OK"
+    else
+        note "$V_LABEL" "MISMATCH"
+    fi
+}
+
+# Reports a state without making it a boot-readiness failure. Used for the
+# helpers nothing else on the device depends on: their absence is worth
+# saying out loud, but it must not tell the operator not to boot.
+report() {
+    printf '    %-24s %s\n' "$1" "${2:-NO RESULT}"
+}
+
+# Decide a presence marker exactly as the code that reads it decides: a regular
+# file, root owned, and not group or other writable. l8fdr.c:bypass_enabled(),
+# l8localauth.m:marker_enabled() and l8persona.m:marker_enabled() all test that,
+# so testing only for existence reported markers live that every consumer then
+# rejects, which leaves the feature off while provisioning calls it on.
+#
+# Parsed out of `ls -ln` rather than stat(1), whose format flag is not portable:
+# this ramdisk carries GNU coreutils, where `stat -f` asks about the filesystem
+# instead of the file and the owner test silently reads as a failure. awk is not
+# present either, so the mode string is matched with shell globs. Fields are
+# mode, links, uid; mode positions 6 and 9 are the group and other write bits.
+#
+# Prints MISSING, OK, or BAD with the reason.
+marker_state() {
+    sh_dev "M='$1'"'
+if [ ! -f "$M" ] || [ -L "$M" ]; then echo MISSING; exit 0; fi
+set -- $(ls -ln "$M")
+case "$1" in
+    ?????w*)    echo "BAD (group writable)"; exit 0 ;;
+    ????????w*) echo "BAD (other writable)"; exit 0 ;;
+esac
+[ "$3" = 0 ] && echo OK || echo "BAD (owner uid $3, not root)"' | tr -d '\r'
+}
+
+# The same verdict in the vocabulary the two tweak markers report in. A
+# provision sets both aside, so one that is live here is an anomaly and ENABLED
+# fails the run. A malformed one is not an anomaly: the tweak rejects it, so it
+# reports dormant with the reason instead of failing on a device that is in fact
+# inert.
+tweak_marker() {
+    state=$(marker_state "$1")
+    case "$state" in
+        MISSING) echo dormant ;;
+        OK)      echo ENABLED ;;
+        *)       echo "dormant, $state" ;;
+    esac
+}
+
+# The opposite case: a marker the device is meant to be carrying, where both
+# absent and malformed are faults. Testing only for existence reported OK for
+# markers l8pair.c and l8remotepairing.c then reject on exactly the terms
+# marker_state checks, which leaves the fallback off while this calls it on.
+required_marker() {
+    state=$(marker_state "$1")
+    case "$state" in BAD*) echo "MISMATCH $state" ;; *) echo "$state" ;; esac
+}
+
+# `ls -ln` is the only mode reader this ramdisk can be relied on for, so the
+# octal modes in TWEAK_SET are matched against their symbolic form. Listed
+# rather than computed, and fatal on anything unlisted, so adding a mode to the
+# table cannot quietly turn its verification into a no-op.
+symbolic_mode() {
+    case "$1" in
+        0755) echo '-rwxr-xr-x' ;;
+        0644) echo '-rw-r--r--' ;;
+        *)    die "no symbolic form recorded for mode $1" ;;
+    esac
+}
+
+# Say why one tweak-set entry's device copy is unacceptable, or print nothing.
+#
+# Two layouts are valid and a correct device can be in either: what provisioning
+# wrote, and what ElleKit's deb leaves at the three paths it owns once finalize
+# has installed it. Accepting only the first reported MISMATCH for a finalized
+# device, which is the normal end state of the documented workflow.
+tweak_entry_fault() {
+    tweak_fields "$1"
+    # Which path the content is read from. Normally the entry's own, but not for
+    # a path the package replaced with a symlink: ElleKit's link text is the
+    # absolute /var/jb/usr/lib/ellekit/libinjector.dylib, and in SSHRD /var is
+    # the ramdisk's own read-only tree while the Data volume is /mnt2 (the same
+    # mapping install_bootstrap.sh records). Following it from here lands in the
+    # wrong root and returns nothing, so a correctly finalized loader read as
+    # absent. The link names an image that is itself an entry in this table, so
+    # its target is translated to the mounted path and read there.
+    tf_read=$tweak_dst
+    tf_islink=0
+    case "$tweak_pkg" in
+        pkglink=*)
+            if sh_dev "[ -L '$tweak_dst' ]" >/dev/null 2>&1; then
+                tf_islink=1
+                tf_read=/mnt2/jb${tweak_pkg#*=./var/jb}
+            fi ;;
+    esac
+    sh_dev "cat '$tf_read'" > payload/.work/verify.tweak 2>/dev/null || true
+    [ -s payload/.work/verify.tweak ] || { echo absent; return; }
+    tf_got=$(shasum -a 256 payload/.work/verify.tweak | awk '{print $1}')
+
+    # Content alone is not enough: these reads run as root over ssh, so cat of a
+    # mode-000 loader returns the right bytes while dlopen from every ordinary
+    # process fails. Compared symbolically because `ls -ln` is what this ramdisk
+    # can be relied on to produce; see marker_state above for why not stat(1).
+    # GNU ls appends '.' or '+' for an ACL, so a trailing one is dropped.
+    tf_ls=$(sh_dev "ls -ln '$tweak_dst'" | tr -d '\r')
+    tf_mode=$(printf '%s\n' "$tf_ls" | awk '{print $1}')
+    tf_mode=${tf_mode%[.+]}
+    tf_uid=$(printf '%s\n' "$tf_ls" | awk '{print $3}')
+    [ "$tf_uid" = 0 ] || { echo "owner uid $tf_uid, not root"; return; }
+
+    # The form provisioning writes. Its mode is ours to require.
+    if [ "$tf_got" = "$(shasum -a 256 "$tweak_src" | awk '{print $1}')" ]; then
+        [ "$tf_mode" = "$(symbolic_mode "$tweak_mode")" ] || echo "mode $tf_mode"
+        return
+    fi
+
+    # The form ElleKit's package leaves behind. Only the paths carrying a package
+    # form may take it.
+    case "$tweak_pkg" in
+        pkg=*|pkglink=*) ;;
+        *) echo "content"; return ;;
+    esac
+    tf_pkg=$(tweak_pkg_hash "${tweak_pkg#*=}")
+    [ -n "$tf_pkg" ] \
+        || { echo "content, and no ellekit.deb here to compare the package form"; return; }
+    [ "$tf_got" = "$tf_pkg" ] || { echo content; return; }
+    # The mode is the package's to choose, but not anyone else's to change. An
+    # earlier comment here said it was dpkg's business and checked nothing,
+    # which accepted a mode-000 injector that no ordinary process can load,
+    # exactly as the provisioned form did before it was checked. The expectation
+    # is the one finalize.sh uses, out of ellekit.pin.
+    tf_want=$(tweak_pkg_mode "/var/jb${tweak_pkg#*=./var/jb}")
+    if [ -n "$tf_want" ] && [ "$tf_islink" = 0 ] && [ "$tf_mode" != "$tf_want" ]; then
+        echo "mode $tf_mode, the package ships $tf_want"
+        return
+    fi
+    case "$tweak_pkg" in
+        pkglink=*)
+            [ "$tf_islink" = 1 ] \
+                || { echo "the package ships a symlink here, found $tf_mode"; return; }
+            # Where the link actually points, not just that it is one. Reading
+            # the declared canonical path rather than following the link fixed
+            # the wrong-root problem but stopped checking the link at all: a
+            # loader repointed at MobileSafety.dylib still produced the expected
+            # injector hash and passed, while the next normal boot followed the
+            # wrong link and loaded no injector.
+            #
+            # Taken from the `ls -ln` already fetched above, which prints
+            # "... name -> target" for a symlink, so this needs no readlink;
+            # that tool is not part of this ramdisk's known set.
+            tf_target=${tf_ls#*" -> "}
+            [ "$tf_target" != "$tf_ls" ] \
+                || { echo "could not read the link target from: $tf_ls"; return; }
+            [ "$tf_target" = "/var/jb${tweak_pkg#*=./var/jb}" ] \
+                || echo "link points at $tf_target" ;;
     esac
 }
 mkdir -p payload/.work
@@ -998,55 +2172,183 @@ verify_userland_patch ctkd \
     /mnt1/System/Library/Frameworks/CryptoTokenKit.framework/ctkd
 verify_userland_patch lockdownd /mnt1/usr/libexec/lockdownd
 verify_userland_patch remotepairingdeviced /mnt1/usr/libexec/remotepairingdeviced
+# The keychain path retires the l8wifi fallback (the wifi step handles this);
+# the verify then expects the pieces absent instead of failing on them.
+#
+# This is a query, not a mutation, so it goes through sh_dev and never
+# must_dev: must_dev demands DONE_OK, which a query cannot print, and this
+# line once died the whole verify report with a swallowed default message
+# while the command substitution hid even that. The answer is checked against
+# the only two values it can have, and anything else dies naming what the
+# device actually returned.
+W_RETIRED=$(sh_dev "if test -f /mnt1/usr/lib/.liter8-keychain && ! test -f /mnt1/usr/lib/l8wifi.dylib; then echo yes; else echo no; fi" 2>&1 | tr -d ' \r')
+case "$W_RETIRED" in
+    yes)
+        note "AirPort credential fallback" "retired - keychain owns credentials"
+        note "AirPort credential marker" "retired"
+        ;;
+    no)
+        verify_userland_patch wifid /mnt1/usr/sbin/wifid
+        note "AirPort credential marker" "$(required_marker /mnt1/usr/lib/.liter8-wifi-credentials)"
+        ;;
+    *)
+        die "could not query the keychain/wifi state: expected yes or no, got '${W_RETIRED:-nothing}'"
+        ;;
+esac
+if [ "$HAS_BASEBAND" = 1 ]; then
+    verify_userland_patch CommCenter \
+        /mnt1/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter
+else
+    note "CommCenter patch" "not used: this board has no baseband"
+fi
 
-if [ -f payload/l8pair.dylib ]; then
-    pairing_want=$(shasum -a 256 payload/l8pair.dylib | awk '{print $1}')
-    sh_dev '/bin/cat /mnt1/usr/lib/l8pair.dylib' \
-        > payload/.work/verify.l8pair 2>/dev/null || true
-    if [ -s payload/.work/verify.l8pair ] && \
-       [ "$(shasum -a 256 payload/.work/verify.l8pair | awk '{print $1}')" = "$pairing_want" ] && \
-       codesign -v payload/.work/verify.l8pair >/dev/null 2>&1; then
-        pairing_library_state=OK
-    else
-        pairing_library_state=MISMATCH
-    fi
+
+verify_system_dylib "l8pair dylib" payload/l8pair.dylib /mnt1/usr/lib/l8pair.dylib
+verify_system_dylib "l8remotepairing dylib" payload/l8remotepairing.dylib /mnt1/usr/lib/l8remotepairing.dylib
+verify_system_dylib "l8coreauth dylib" payload/l8coreauth.dylib /mnt1/usr/lib/l8coreauth.dylib
+if [ "$HAS_BASEBAND" = 1 ]; then
+    verify_system_dylib "l8fdr dylib" payload/l8fdr.dylib /mnt1/usr/lib/l8fdr.dylib
 else
-    pairing_library_state=MISSING
+    note "l8fdr dylib" "not used: this board has no baseband"
 fi
-note "l8pair dylib" "$pairing_library_state"
-if [ -f payload/l8remotepairing.dylib ]; then
-    remotepairing_want=$(shasum -a 256 payload/l8remotepairing.dylib | awk '{print $1}')
-    sh_dev '/bin/cat /mnt1/usr/lib/l8remotepairing.dylib' \
-        > payload/.work/verify.l8remotepairing 2>/dev/null || true
-    if [ -s payload/.work/verify.l8remotepairing ] && \
-       [ "$(shasum -a 256 payload/.work/verify.l8remotepairing | awk '{print $1}')" = "$remotepairing_want" ] && \
-       codesign -v payload/.work/verify.l8remotepairing >/dev/null 2>&1; then
-        remotepairing_library_state=OK
-    else
-        remotepairing_library_state=MISMATCH
-    fi
+# Reported separately from the dylib: with the dylib present and the marker gone the
+# bypass is deliberately inert, which is a recovery state rather than a broken one.
+if [ "$HAS_BASEBAND" = 1 ]; then
+    note "FDR sik bypass marker" "$(required_marker /mnt1/usr/lib/.liter8-fdr-sik-bypass)"
+fi
+note "pairing fallback marker" "$(required_marker /mnt2/root/Library/Lockdown/.liter8-pairing-fallback)"
+note "RemoteXPC fallback marker" "$(required_marker /mnt1/usr/lib/.liter8-remotepairing-fallback)"
+case "$W_RETIRED" in
+    yes)
+        # The keychain path owns AirPort credentials: the wifi dylib and the
+        # credentials marker are absent BY DESIGN in this state. Verifying the
+        # dylib against its payload copy would report a healthy retirement as
+        # MISMATCH, and the marker's absence as MISSING, so both are reported
+        # as the retirement they are instead.
+        note "l8wifi dylib" "retired (absent by design)"
+        ;;
+    *)
+        verify_system_dylib "l8wifi dylib" payload/l8wifi.dylib /mnt1/usr/lib/l8wifi.dylib
+        note "AirPort credential marker" "$(required_marker /mnt1/usr/lib/.liter8-wifi-credentials)"
+        ;;
+esac
+# These three must run ON the device: /mnt1 and /mnt2 are ramdisk mounts, not
+# host paths, and a host-side `test` here has reported MISSING for files that
+# exist ever since this script carried its macOS legs.
+note "l8keychain dylib" "$(sh_dev '[ -f /mnt1/usr/lib/l8keychain.dylib ] && echo present || echo MISSING' | tr -d '\r')"
+note "l8keychain enable marker" "$(required_marker /mnt1/usr/lib/.liter8-keychain)"
+sh_dev 'cat /mnt1/usr/libexec/securityd' > payload/.work/verify.securityd 2>/dev/null || true
+# The string alone is not proof: what keeps securityd startable when the shim
+# is absent is the load command being LC_LOAD_WEAK_DYLIB (0x80000018). The
+# path sits 24 bytes into that command, so the command word is checked at
+# path-24 and the verdict names what was actually found.
+SEC_STATE=$(python3 - payload/.work/verify.securityd <<'PY' 2>&1
+import sys
+
+try:
+    blob = open(sys.argv[1], "rb").read()
+except OSError as error:
+    print(f"CHECK-FAILED: could not read securityd over the SSHRD link ({error})")
+    sys.exit(0)
+# The redirect above always creates the file, so a failed SSHRD read shows up
+# as an empty readback, not a missing file. Reporting that as MISSING would
+# blame the patch for a link failure.
+if not blob:
+    print("CHECK-FAILED: empty readback of securityd over the SSHRD link")
+    sys.exit(0)
+needle = b"/usr/lib/l8keychain.dylib"
+i = blob.find(needle)
+if i < 0:
+    print("MISSING: securityd carries no l8keychain.dylib path")
+    sys.exit(0)
+cmd = blob[i - 24:i - 20]
+if cmd == b"\x18\x00\x00\x80":
+    print("present")
+else:
+    print(f"MISSING: the l8keychain load command is {cmd.hex()}, not LC_LOAD_WEAK_DYLIB")
+PY
+)
+# Only the checker's three known verdicts pass through as-is. Anything else
+# (a python3 traceback, an empty capture) matches none of note()'s failure
+# patterns and would leave FAIL unset, so it is reported as CHECK-FAILED.
+case "$SEC_STATE" in
+    present|MISSING:*|CHECK-FAILED:*) note "securityd weak load" "$SEC_STATE" ;;
+    *) note "securityd weak load" "CHECK-FAILED: unexpected checker output: $(printf '%s' "$SEC_STATE" | tail -1)" ;;
+esac
+# Present is not enough: a master securityd cannot read leaves the keychain
+# unable to keep anything across a reboot, so the owner is checked too.
+SECD_UID=$(securityd_uid)
+if [ -n "$SECD_UID" ]; then
+    note "l8keychain master" "$(keychain_master_state "$SECD_UID")"
 else
-    remotepairing_library_state=MISSING
+    note "l8keychain master" "CHECK-FAILED: could not read the _securityd uid from the target's passwd"
 fi
-note "l8remotepairing dylib" "$remotepairing_library_state"
-if [ -f payload/l8coreauth.dylib ]; then
-    coreauth_want=$(shasum -a 256 payload/l8coreauth.dylib | awk '{print $1}')
-    sh_dev '/bin/cat /mnt1/usr/lib/l8coreauth.dylib' \
-        > payload/.work/verify.l8coreauth 2>/dev/null || true
-    if [ -s payload/.work/verify.l8coreauth ] && \
-       [ "$(shasum -a 256 payload/.work/verify.l8coreauth | awk '{print $1}')" = "$coreauth_want" ] && \
-       codesign -v payload/.work/verify.l8coreauth >/dev/null 2>&1; then
-        coreauth_library_state=OK
-    else
-        coreauth_library_state=MISMATCH
-    fi
-else
-    coreauth_library_state=MISSING
-fi
-note "l8coreauth dylib" "$coreauth_library_state"
-note "pairing fallback marker" "$(sh_dev '[ -f /mnt2/root/Library/Lockdown/.liter8-pairing-fallback ] && [ ! -L /mnt2/root/Library/Lockdown/.liter8-pairing-fallback ] && echo OK || echo MISSING' | tr -d '\r')"
-note "RemoteXPC fallback marker" "$(sh_dev '[ -f /mnt1/usr/lib/.liter8-remotepairing-fallback ] && [ ! -L /mnt1/usr/lib/.liter8-remotepairing-fallback ] && echo OK || echo MISSING' | tr -d '\r')"
 note "pairing fallback key" "$(sh_dev '[ -s /mnt2/root/Library/Lockdown/liter8_pairing_key.der ] && echo generated || echo pending' | tr -d '\r')"
+
+# The trustd user-domain trust store: the interposer, its enable marker, and
+# the same weak-load needle check securityd gets. The string alone is not
+# proof the shim will load: the command word must be LC_LOAD_WEAK_DYLIB
+# (0x80000018) at path-24, or trustd dies at exec when the dylib is absent.
+# Without the interposer every certificate profile install rolls back with
+# "unable to initialize trust store for user domain" (-26276), so a MISSING
+# here means profile installs are broken on this device, not a convenience.
+note "l8trustd dylib" "$(sh_dev '[ -f /mnt1/usr/lib/l8trustd.dylib ] && echo present || echo MISSING' | tr -d '\r')"
+note "l8trustd enable marker" "$(required_marker /mnt1/usr/lib/.liter8-trustd)"
+sh_dev 'cat /mnt1/usr/libexec/trustd' > payload/.work/verify.trustd 2>/dev/null || true
+TRUSTD_STATE=$(python3 - payload/.work/verify.trustd <<'PY' 2>&1
+import sys
+
+try:
+    blob = open(sys.argv[1], "rb").read()
+except OSError as error:
+    print(f"CHECK-FAILED: could not read trustd over the SSHRD link ({error})")
+    sys.exit(0)
+# The redirect above always creates the file, so a failed SSHRD read shows up
+# as an empty readback, not a missing file. Reporting that as MISSING would
+# blame the patch for a link failure.
+if not blob:
+    print("CHECK-FAILED: empty readback of trustd over the SSHRD link")
+    sys.exit(0)
+needle = b"/usr/lib/l8trustd.dylib"
+i = blob.find(needle)
+if i < 0:
+    print("MISSING: trustd carries no l8trustd.dylib path")
+    sys.exit(0)
+cmd = blob[i - 24:i - 20]
+if cmd == b"\x18\x00\x00\x80":
+    print("present")
+else:
+    print(f"MISSING: the l8trustd load command is {cmd.hex()}, not LC_LOAD_WEAK_DYLIB")
+PY
+)
+# Only the checker's three known verdicts pass through as-is; anything else
+# is reported as CHECK-FAILED, the same contract the securityd check keeps.
+case "$TRUSTD_STATE" in
+    present|MISSING:*|CHECK-FAILED:*) note "trustd weak load" "$TRUSTD_STATE" ;;
+    *) note "trustd weak load" "CHECK-FAILED: unexpected checker output: $(printf '%s' "$TRUSTD_STATE" | tail -1)" ;;
+esac
+
+# The os_log reader. Its state is the file's own hash, because the binary is
+# a fixed resource: the same bytes, or the tool is not the one that was
+# validated. Reported and never fatal, because the reader is a convenience
+# and nothing else on the device depends on it. Failing here would make a
+# device provisioned without the logging step report "do not boot".
+if [ -f "$OSLOG" ]; then
+    oslog_want=$(shasum -a 256 "$OSLOG" | awk '{print $1}')
+    sh_dev '/bin/cat /mnt2/root/oslog' \
+        > payload/.work/verify.oslog 2>/dev/null || true
+    if [ -s payload/.work/verify.oslog ] && \
+       [ "$(shasum -a 256 payload/.work/verify.oslog | awk '{print $1}')" = "$oslog_want" ]; then
+        oslog_state=OK
+    elif [ -s payload/.work/verify.oslog ]; then
+        oslog_state=MISMATCH
+    else
+        oslog_state="not installed"
+    fi
+else
+    oslog_state="not installed"
+fi
+report "oslog reader" "$oslog_state"
 
 sh_dev '/bin/cat /mnt2/db/com.apple.xpc.launchd/disabled.plist' \
     > payload/.work/verify.disabled.plist 2>/dev/null || true
@@ -1085,8 +2387,53 @@ else
     ddiwatch_state=MISSING
 fi
 note "ddiwatch System" "$ddiwatch_state"
+if [ -f boothelper/l8boot ]; then
+    expected_l8boot=$(shasum -a 256 boothelper/l8boot | awk '{print $1}')
+    sh_dev '/bin/cat /mnt1/usr/local/bin/l8boot' \
+        > payload/.work/verify.l8boot 2>/dev/null || true
+    if [ -s payload/.work/verify.l8boot ] && \
+       [ "$(shasum -a 256 payload/.work/verify.l8boot | awk '{print $1}')" = "$expected_l8boot" ] && \
+       codesign -v payload/.work/verify.l8boot >/dev/null 2>&1; then
+        l8boot_state=OK
+    else
+        l8boot_state=MISMATCH
+    fi
+else
+    l8boot_state=MISSING
+fi
+note "l8boot System" "$l8boot_state"
 note "sbextissue System"  "$(sh_dev '[ -x /mnt1/usr/local/bin/sbextissue ] && echo present || echo ABSENT' | tr -d '\r')"
 note "pfruntimeprobe"     "$(sh_dev '[ -x /mnt2/jb/usr/bin/pfruntimeprobe ] && echo present || echo ABSENT' | tr -d '\r')"
+
+# Reported only when this run installs the opt-in iPad 8 fixes set. A built
+# payload/fixes alone is not enough: `liter8 fw tweaks` and build_tweaks.sh
+# build it too, and a default run never installs it, so checking it there made
+# every default provision fail on files it was never meant to write. `fw tweaks
+# --check` verifies the set on a booted device.
+if wants fixes && [ -s payload/fixes/MANIFEST ]; then
+    tweaks_total=0
+    tweaks_bad=""
+    mkdir -p payload/.work/fixes
+    while read -r t_sha t_mode t_path t_staged <&3; do
+        tweaks_total=$((tweaks_total + 1))
+        # An absent file exits 0 with no output, so sh_dev does not spend five
+        # SSH retries on it; the empty readback still reports MISMATCH below.
+        sh_dev "[ ! -e '$(tweak_device_path "$t_path")' ] || /bin/cat '$(tweak_device_path "$t_path")'" \
+            > payload/.work/fixes/verify 2>/dev/null || true
+        if [ ! -s payload/.work/fixes/verify ] || \
+           [ "$(shasum -a 256 payload/.work/fixes/verify | awk '{print $1}')" != "$t_sha" ]; then
+            tweaks_bad="$tweaks_bad ${t_path##*/}"
+        fi
+    done 3< payload/fixes/MANIFEST
+    if [ -z "$tweaks_bad" ]; then
+        note "tweaks.list payload" "$tweaks_total files OK"
+    else
+        note "tweaks.list payload" "MISMATCH$tweaks_bad"
+    fi
+    while read -r m_name m_path m_default <&3; do
+        note "switch $m_name" "$(sh_dev "[ -f '$(tweak_device_path "$m_path")' ] && echo on || echo off" | tr -d '\r')"
+    done 3< payload/fixes/MARKERS
+fi
 
 if [ -f payload/uicache ]; then
     expected_uicache=$(shasum -a 256 payload/uicache | awk '{print $1}')
@@ -1099,6 +2446,22 @@ else
 fi
 note "uicache iOS 27" "$uicache_state"
 
+# One device build output against its staged copy: same hash and executable.
+# lhook, systemhook.dylib and sbextissue are build outputs that do not depend
+# on which launchd the build ships, so their staged copies stay a valid
+# reference even when the staged launchd pair is from another build.
+# $4 is appended to MISMATCH so the caller can say why a mismatch is ambiguous.
+staged_output_state() {
+    sh_dev "cat '$2'" > "$3" 2>/dev/null || true
+    if [ -s "$3" ] && \
+       [ "$(shasum -a 256 "$3" | awk '{print $1}')" = "$1" ] && \
+       sh_dev "[ -x '$2' ]" >/dev/null 2>&1; then
+        echo OK
+    else
+        echo "MISMATCH$4"
+    fi
+}
+
 if [ -f payload/launchd.orig ] && [ -f payload/launchd.hooked ] && \
    [ -f payload/lhook.dylib ] && [ -f payload/systemhook.dylib ] && \
    [ -f payload/sbextissue ]; then
@@ -1109,17 +2472,58 @@ if [ -f payload/launchd.orig ] && [ -f payload/launchd.hooked ] && \
     verify_sbextissue=$(shasum -a 256 payload/sbextissue | awk '{print $1}')
     if [ "$verify_stock" != "$LAUNCHD_SHA" ] || \
        ! python3 launchdhook/verify_diff.py payload/launchd.orig payload/launchd.hooked >/dev/null; then
-        injection_launchd=MISMATCH
-        injection_backup=MISMATCH
-        injection_hook=MISMATCH
-        injection_systemhook=MISMATCH
-        injection_sbextissue=MISMATCH
+        # The five verdicts below compare the device against the staged
+        # payload copies, so a stale reference reports the healthy device as
+        # MISMATCH without a word of why. A --check run re-stages the workflow
+        # directory and drops the Nov-1-era copies from device/payload back
+        # in, which is exactly how this bit a correctly provisioned 24B156.
+        # Only the launchd pair is build-specific, so only those two verdicts
+        # need another reference.
+        #
+        # The stock backup is verified against the profile oracle directly:
+        # LAUNCHD_SHA IS the stock launchd of this build, wherever it came
+        # from. The hooked launchd is re-derived from the device's own backup
+        # with the same deterministic patcher the deploy ran, then compared
+        # byte for byte. lhook, systemhook.dylib and sbextissue do not depend
+        # on the launchd build, so they are still checked against their staged
+        # copies. Those copies may be as old as the launchd pair, so a
+        # mismatch here says so instead of blaming the device outright.
+        stale_note=" vs staged copy, which may be as stale as the launchd pair"
+        injection_hook=$(staged_output_state "$verify_lhook" /mnt1/usr/lib/lhook payload/.work/verify.lhook "$stale_note")
+        injection_systemhook=$(staged_output_state "$verify_systemhook" /mnt1/usr/lib/systemhook.dylib payload/.work/verify.systemhook "$stale_note")
+        injection_sbextissue=$(staged_output_state "$verify_sbextissue" /mnt1/usr/local/bin/sbextissue payload/.work/verify.sbextissue "$stale_note")
+
+        sh_dev 'cat /mnt1/sbin/launchd.bak' > payload/.work/verify.launchd.bak 2>/dev/null || true
+        if [ -s payload/.work/verify.launchd.bak ] && \
+           [ "$(shasum -a 256 payload/.work/verify.launchd.bak | awk '{print $1}')" = "$LAUNCHD_SHA" ] && \
+           sh_dev '[ -x /mnt1/sbin/launchd.bak ]'; then
+            injection_backup=OK
+        else
+            injection_backup=MISMATCH
+        fi
+
+        injection_launchd=STALE-REF
+        if [ -s payload/.work/verify.launchd.bak ]; then
+            python3 launchdhook/patch_launchd.py payload/.work/verify.launchd.bak \
+                -o payload/.work/verify.launchd.expected --apply >/dev/null 2>&1 \
+                && python3 launchdhook/resign_pagehashes.py payload/.work/verify.launchd.expected --apply >/dev/null 2>&1 \
+                && sh_dev 'cat /mnt1/sbin/launchd' > payload/.work/verify.launchd 2>/dev/null \
+                && cmp -s payload/.work/verify.launchd.expected payload/.work/verify.launchd \
+                && sh_dev '[ -x /mnt1/sbin/launchd ]' \
+                && injection_launchd=OK || injection_launchd=MISMATCH
+        fi
+
+        # report, not note: this describes the host's staged copies, not the
+        # device. Every device verdict below still fails closed on its own, so
+        # a stale host reference no longer blocks a device that verified.
+        if [ "$verify_stock" != "$LAUNCHD_SHA" ]; then
+            report "staged launchd reference" "STALE: launchd.orig is $verify_stock, not this profile's stock $LAUNCHD_SHA; the launchd lines below verify against the device's own stock backup and the deterministic patcher"
+        else
+            report "staged launchd reference" "STALE: launchd.hooked does not correspond to launchd.orig (verify_diff failed); the launchd lines below verify against the device's own stock backup and the deterministic patcher"
+        fi
     else
         sh_dev 'cat /mnt1/sbin/launchd' > payload/.work/verify.launchd 2>/dev/null || true
         sh_dev 'cat /mnt1/sbin/launchd.bak' > payload/.work/verify.launchd.bak 2>/dev/null || true
-        sh_dev 'cat /mnt1/usr/lib/lhook' > payload/.work/verify.lhook 2>/dev/null || true
-        sh_dev 'cat /mnt1/usr/lib/systemhook.dylib' > payload/.work/verify.systemhook 2>/dev/null || true
-        sh_dev 'cat /mnt1/usr/local/bin/sbextissue' > payload/.work/verify.sbextissue 2>/dev/null || true
         [ -s payload/.work/verify.launchd ] && \
             [ "$(shasum -a 256 payload/.work/verify.launchd | awk '{print $1}')" = "$verify_hooked" ] && \
             sh_dev '[ -x /mnt1/sbin/launchd ]' \
@@ -1128,18 +2532,9 @@ if [ -f payload/launchd.orig ] && [ -f payload/launchd.hooked ] && \
             [ "$(shasum -a 256 payload/.work/verify.launchd.bak | awk '{print $1}')" = "$verify_stock" ] && \
             sh_dev '[ -x /mnt1/sbin/launchd.bak ]' \
             && injection_backup=OK || injection_backup=MISMATCH
-        [ -s payload/.work/verify.lhook ] && \
-            [ "$(shasum -a 256 payload/.work/verify.lhook | awk '{print $1}')" = "$verify_lhook" ] && \
-            sh_dev '[ -x /mnt1/usr/lib/lhook ]' \
-            && injection_hook=OK || injection_hook=MISMATCH
-        [ -s payload/.work/verify.systemhook ] && \
-            [ "$(shasum -a 256 payload/.work/verify.systemhook | awk '{print $1}')" = "$verify_systemhook" ] && \
-            sh_dev '[ -x /mnt1/usr/lib/systemhook.dylib ]' \
-            && injection_systemhook=OK || injection_systemhook=MISMATCH
-        [ -s payload/.work/verify.sbextissue ] && \
-            [ "$(shasum -a 256 payload/.work/verify.sbextissue | awk '{print $1}')" = "$verify_sbextissue" ] && \
-            sh_dev '[ -x /mnt1/usr/local/bin/sbextissue ]' \
-            && injection_sbextissue=OK || injection_sbextissue=MISMATCH
+        injection_hook=$(staged_output_state "$verify_lhook" /mnt1/usr/lib/lhook payload/.work/verify.lhook "")
+        injection_systemhook=$(staged_output_state "$verify_systemhook" /mnt1/usr/lib/systemhook.dylib payload/.work/verify.systemhook "")
+        injection_sbextissue=$(staged_output_state "$verify_sbextissue" /mnt1/usr/local/bin/sbextissue payload/.work/verify.sbextissue "")
     fi
 else
     injection_launchd=MISSING
@@ -1154,7 +2549,72 @@ note "lhook.dylib" "$injection_hook"
 note "icon systemhook" "$injection_systemhook"
 note "icon token issuer" "$injection_sbextissue"
 note "lhook deny policy" "$(sh_dev '[ -s /mnt2/jb/etc/lhook.deny ] && ! grep -qx xpcproxy /mnt2/jb/etc/lhook.deny && echo OK || echo MISSING' | tr -d '\r')"
-note "lhook first boot" "$(sh_dev '[ -e /mnt2/jb/.lhook_enabled ] && echo ENABLED || echo disabled' | tr -d '\r')"
+
+if [ -f payload/lhookctl ]; then
+    verify_lhookctl=$(shasum -a 256 payload/lhookctl | awk '{print $1}')
+    sh_dev 'cat /mnt2/jb/usr/bin/lhookctl' > payload/.work/verify.lhookctl 2>/dev/null || true
+    [ -s payload/.work/verify.lhookctl ] && \
+        [ "$(shasum -a 256 payload/.work/verify.lhookctl | awk '{print $1}')" = "$verify_lhookctl" ] && \
+        sh_dev '[ -x /mnt2/jb/usr/bin/lhookctl ]' \
+        && lhookctl_state=OK || lhookctl_state=MISMATCH
+else
+    lhookctl_state=MISSING
+fi
+# Without the controller the session-bound hook cannot be enabled through the
+# documented interface, so --check reporting the injection setup complete while
+# it is absent is a false pass. The write path hashed it; this is the path that
+# runs on its own.
+note "lhookctl" "$lhookctl_state"
+
+# A marker observed from the ramdisk is stale by construction: it holds the UUID
+# of a boot session that has already ended, and kern.bootsessionuuid is new on
+# every boot, so the guard in lhook_session.h cannot match it. Reporting its
+# presence as ENABLED made `fw provision --check` call a safe device unsafe,
+# because --check runs only mounts and verify and so never reaches the step that
+# moves the marker aside. Report the file, not a verdict the guard contradicts.
+note "lhook first boot" "$(sh_dev '[ -e /mnt2/jb/.lhook_enabled ] && echo "stale marker, guard disables it" || echo disabled' | tr -d '\r')"
+
+# The tweak set. Every file compared byte-for-byte against what the host built,
+# including the second copy of the loader at the path lhook dlopens: that one is
+# the whole point, and a missing TweakLoader.dylib is exactly the state where
+# injection silently does nothing.
+if [ "$TWEAK_PAYLOAD" = none ]; then
+    # Not a failure. fetch_payloads.sh skips the whole set when ellekit.space is
+    # unreachable and the provisioning step skips with it, so an operator who
+    # ran without network has no tweak stack by design. Nothing on the device
+    # needs one to boot, and calling this MISSING failed a run that is fine.
+    tweak_state="not built"
+elif [ "$TWEAK_PAYLOAD" = partial ]; then
+    tweak_state="MISSING part of the host tweak payload"
+else
+    tweak_state=OK
+    for entry in $TWEAK_SET; do
+        tweak_fields "$entry"
+        v_fault=$(tweak_entry_fault "$entry")
+        [ -z "$v_fault" ] || {
+            tweak_state="MISMATCH /var/jb${tweak_dst#/mnt2/jb} ($v_fault)"
+            break
+        }
+    done
+fi
+note "tweak loader set" "$tweak_state"
+
+# The directories, not just their contents: a verified tweak in a directory
+# another account can write is one rename away from being replaced.
+tweak_dirs=$(tweak_dir_faults)
+if [ -n "$tweak_dirs" ]; then
+    note "tweak destinations" "UNSAFE $(printf '%s' "$tweak_dirs" | tr '\n' ',')"
+else
+    note "tweak destinations" "no symlink, nothing writable by another account"
+fi
+# ENABLED is a failure for these two but not for .lhook_enabled above, and the
+# difference is real rather than an oversight. The injection marker is session
+# bound: it carries a boot-session UUID the guard compares, so a leftover one is
+# inert. These two have no session to compare, so a well-formed leftover is live
+# on the next boot. Nothing neutralises them, which is why a provision sets them
+# aside and why finding one here is a genuine anomaly.
+note "l8localauth first boot" "$(tweak_marker /mnt2/jb/.liter8-localauth)"
+note "l8persona first boot" "$(tweak_marker /mnt2/jb/.liter8-persona)"
 
 # The cache is the one file that can be the right SIZE and still be wrong, and
 # it is what provides SSH on a normal boot. Pull it back and check its contents.

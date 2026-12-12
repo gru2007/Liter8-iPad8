@@ -13,8 +13,9 @@ failing the process, and PID 1 failing to launch is an unbootable device.
 The command has to fit in the zero padding between the end of the existing load
 commands and the start of the first __TEXT section. launchd on 24A5390f has 48
 bytes there, which caps the path at 23 characters. That is why the reference
-implementation uses a short path. On 23H30 the padding is only 40 bytes,
-so Liter8 uses /usr/lib/lhook (14 characters), which fits both builds.
+implementation uses a two-character path; it is not a stylistic choice.
+iPadOS 26.7.1 23H30 launchd has only 40 bytes, a 15-character budget, so
+Liter8 uses /usr/lib/lhook (14 characters), which fits both.
 
 The hook must live on the System volume. At the moment dyld resolves launchd's
 dependencies the Data volume is not mounted yet, so /var/jb is not reachable.

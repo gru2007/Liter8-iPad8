@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from liter8_workflow import Context, DEFAULT_BOOT_FIRMWARE, WorkflowError, run, validate_boot_firmware
+from liter8_workflow import Context, WorkflowError, run
 
 
 # Output names are the stable interface consumed by the device boot command.
@@ -30,34 +30,80 @@ PASSTHROUGH_IMG4 = [
     ("SEP", "SEP.img4", "rsep"),
 ]
 
+TRUST_CACHES = {"StaticTrustCache", "RestoreTrustCache"}
+
+# Workflow profiles whose boot-jit kernel carries the task-access records.
+TASK_ACCESS_PROFILES = {"ipad11,6-j171aap-23H30", "ipad11,6-j171aap-23H128", "ipad11,6-j171aap-23H131"}
+
+
+def verify_task_access_records(context: Context, kernel_plan: str) -> None:
+    """Reject an old CLI preparing this diagnostic iPad plan without its patches."""
+    if context.profile_id not in TASK_ACCESS_PROFILES or kernel_plan != "boot-jit":
+        return
+    path = context.state / "patch-records" / "boot-kernel.json"
+    try:
+        records = json.loads(path.read_text())
+        by_id = {record["id"]: record for record in records}
+        expected = {f"kernel.task-access.{callback}.{word}"
+                    for callback in ("amfi-get-task", "sandbox-expose-task", "sandbox-get-task", "sandbox-debug")
+                    for word in range(3)}
+        expected.update(f"kernel.task-access.conversion.{n}" for n in range(2))
+        expected.add("kernel.task-access.control-out-trans")
+        marker = b"/TASKAC2_ARM64_T8020".hex()
+        valid = expected.issubset(by_id) and all(
+            by_id[f"kernel.identity.{n}"]["replacementBytes"] == marker for n in range(2))
+    except (OSError, ValueError, TypeError, KeyError):
+        valid = False
+    if not valid:
+        raise WorkflowError("iPad boot-jit is missing task-access records or its version marker; "
+                            "rebuild the selected Liter8 CLI before preparing this boot set")
+
+
 def selected_passthrough(
-    components: dict[str, str], mode: str = "restore",
-    firmware_components: tuple[str, ...] = DEFAULT_BOOT_FIRMWARE,
-    normal_trust_cache: str = "RestoreTrustCache",
+    components: dict[str, str], mode: str, *, static_trust_cache: bool = False,
+    optional_firmware: frozenset[str] = frozenset()
 ) -> list[tuple[str, str, str]]:
-    """BuildManifest supplies paths; the Swift profile supplies required policy."""
-    if mode not in {"normal", "restore"}:
-        raise WorkflowError(f"unknown boot mode: {mode}")
-    if normal_trust_cache not in {"RestoreTrustCache", "StaticTrustCache"}:
-        raise WorkflowError("invalid normal trust cache selection")
-    required = set(validate_boot_firmware(list(firmware_components)))
-    trust_cache = normal_trust_cache if mode == "normal" else "RestoreTrustCache"
-    required.add(trust_cache)
-    # Validate the monitor pair even before checking the other peripherals.
-    has_txm(components, mode, firmware_components)
+    """Firmware from PASSTHROUGH_IMG4 that the selected BuildManifest identity has.
+
+    Exactly one trust cache is sent. n104 boots both modes with
+    RestoreTrustCache; a profile whose normal boot needs the System-volume
+    cache sets static_trust_cache.
+
+    Everything else is mandatory unless the profile names it in
+    optional_firmware. That list comes from the reviewed profile, never from
+    which components happen to be present: deciding by presence means an
+    identity missing an image it should carry passes silently, and
+    validate_boot_set derives its required filenames from this same result, so
+    nothing downstream would notice before the chain reached the device.
+
+    The empty default is the conservative one, which makes the whole set
+    mandatory. j171aap is the one exception, being A12/PPL with no SPTM and
+    therefore none of SPTM, PMP or WCH, and it says so in its own profile.
+    """
+    trust_cache = (
+        "StaticTrustCache" if mode == "normal" and static_trust_cache
+        else "RestoreTrustCache"
+    )
+    unknown = sorted(optional_firmware - {entry[0] for entry in PASSTHROUGH_IMG4})
+    if unknown:
+        raise WorkflowError(
+            f"profile marks firmware optional that is not passthrough: {', '.join(unknown)}"
+        )
+    required = {
+        entry[0] for entry in PASSTHROUGH_IMG4
+        if entry[0] not in optional_firmware and entry[0] not in TRUST_CACHES
+    } | {trust_cache}
     missing = sorted(required - components.keys())
     if missing:
         raise WorkflowError(f"BuildManifest is missing required boot firmware: {', '.join(missing)}")
-    return [entry for entry in PASSTHROUGH_IMG4 if entry[0] in required]
+    return [
+        entry for entry in PASSTHROUGH_IMG4
+        if entry[0] in components and (entry[0] not in TRUST_CACHES or entry[0] == trust_cache)
+    ]
 
 
-def has_txm(
-    components: dict[str, str], mode: str,
-    firmware_components: tuple[str, ...] = DEFAULT_BOOT_FIRMWARE,
-) -> bool:
-    """Reject a partial or profile-inconsistent SPTM/TXM chain."""
-    if mode not in {"normal", "restore"}:
-        raise WorkflowError(f"unknown boot mode: {mode}")
+def has_txm(components: dict[str, str], mode: str) -> bool:
+    """Reject a partial SPTM/TXM pair instead of producing an incomplete chain."""
     txm_name = (
         "Ap,TrustedExecutionMonitor" if mode == "normal"
         else "Ap,RestoreTrustedExecutionMonitor"
@@ -66,10 +112,36 @@ def has_txm(
     has_monitor = txm_name in components
     if has_sptm != has_monitor:
         raise WorkflowError(f"BuildManifest has an incomplete {mode} SPTM/TXM pair")
-    expects_pair = "Ap,SecurePageTableMonitor" in firmware_components
-    if has_monitor != expects_pair:
-        raise WorkflowError(f"BuildManifest {mode} SPTM/TXM pair disagrees with the boot profile")
     return has_monitor
+
+
+def normal_boot_plans(*, patch_txm: bool, tfp0: bool = False) -> tuple[str, str | None]:
+    """Kernel and TXM plans for a normal boot, as (kernel_plan, txm_plan).
+
+    Every normal boot is built for runtime function hooks with TXM's policy
+    flags on, by operator decision. Both plans weaken code signing for every
+    process, and each covers one code-signing monitor and is inert where that
+    monitor is absent: kernel boot-jit carries the PPL patches (only a kernel
+    profile that opts in gets any) and clears the exception-port behavior
+    enforcement byte, and txm boot-permissive turns on the policy flags and
+    lets TXM approve the debug mapping a modified code page needs before it
+    can execute again. No TXM in the identity means no TXM plan.
+
+    `fw get-boot --no-tweaks` is the one way back, for when a code-signing
+    patch is wrong on a new build: kernel boot-public and TXM boot. The CLI
+    always writes LITER8_DISABLE_TWEAK_HOOKS as "0" or "1"; unset (a direct
+    script run) keeps the default, and any other value is refused rather than
+    guessed. tfp0 selects boot-tfp0 only for an explicitly opted-in profile
+    and cannot be combined with the conservative recovery plans.
+    """
+    switch = os.environ.get("LITER8_DISABLE_TWEAK_HOOKS", "0")
+    if switch not in {"0", "1"}:
+        raise WorkflowError(f"LITER8_DISABLE_TWEAK_HOOKS must be 0 or 1, not {switch!r}")
+    if switch == "1" and tfp0:
+        raise WorkflowError("tfp0 cannot be combined with disabled tweak hooks")
+    if switch == "1":
+        return "boot-public", "boot" if patch_txm else None
+    return ("boot-tfp0" if tfp0 else "boot-jit"), "boot-permissive" if patch_txm else None
 
 
 def ticket_from_environment() -> Path:
@@ -122,6 +194,7 @@ def write_boot_manifest(
     mode: str,
     *,
     kernel_plan: str | None = None,
+    txm_plan: str | None = None,
 ) -> None:
     """Bind a device command to the exact artifact family it is about to send."""
     artifacts = {}
@@ -144,6 +217,11 @@ def write_boot_manifest(
     }
     if kernel_plan is not None:
         document["kernelPlan"] = kernel_plan
+    # Recorded for the same reason as the kernel plan: boot-permissive relaxes
+    # code signing for every process, so which TXM a boot set carries must be
+    # visible.
+    if txm_plan is not None:
+        document["txmPlan"] = txm_plan
     (staging / "liter8-boot.json").write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n"
     )
@@ -153,9 +231,15 @@ def build_normal_boot() -> None:
     context = Context.load()
     ticket = ticket_from_environment()
     firmware = selected_passthrough(
-        context.components, "normal", context.boot_firmware_components, context.normal_trust_cache
+        context.components, "normal",
+        static_trust_cache=context.normal_boot_static_trust_cache,
+        optional_firmware=context.optional_passthrough_firmware,
     )
-    patch_txm = has_txm(context.components, "normal", context.boot_firmware_components)
+    patch_txm = has_txm(context.components, "normal")
+    kernel_plan, txm_plan = normal_boot_plans(
+        patch_txm=patch_txm,
+        tfp0=os.environ.get("LITER8_TFP0") == "1",
+    )
 
     # Build beside .liter8 first. A failed resolver or signing step leaves the
     # operator's previous Ramdisk directory intact.
@@ -176,6 +260,8 @@ def build_normal_boot() -> None:
         ibec_source = context.component("iBEC")
         context.extract_im4p(ibec_source, ibec_raw)
         context.apply("iboot", "ibss-normal", ibec_raw, record_name="boot-ibec")
+        for plan in context.normal_ibec_additional_plans:
+            context.apply("iboot", plan, ibec_raw, record_name=f"boot-ibec-{plan}")
         context.repack_im4p(ibec_source, ibec_raw, ibec_im4p)
         create_img4(context, ibec_im4p, ticket, staging / "iBEC.img4")
 
@@ -199,7 +285,7 @@ def build_normal_boot() -> None:
             print("[*] normal boot: patching TXM", flush=True)
             txm = staging / ".TXM.im4p"
             shutil.copy2(context.component("Ap,TrustedExecutionMonitor"), txm)
-            context.apply("txm", "boot", txm, record_name="boot-txm")
+            context.apply("txm", txm_plan, txm, record_name="boot-txm")
             create_img4(context, txm, ticket, staging / "TXM.img4")
 
         print("[*] normal boot: patching DeviceTree", flush=True)
@@ -216,8 +302,9 @@ def build_normal_boot() -> None:
         print("[*] normal boot: patching kernelcache", flush=True)
         kernel = staging / ".Kernelcache.im4p"
         shutil.copy2(context.component("KernelCache"), kernel)
-        kernel_plan = "boot-public"
+        print(f"[*] normal boot: kernel plan {kernel_plan}", flush=True)
         context.apply("kernel", kernel_plan, kernel, record_name="boot-kernel")
+        verify_task_access_records(context, kernel_plan)
         create_img4(
             context, kernel, ticket, staging / "Kernelcache.img4", fourcc="rkrn"
         )
@@ -225,7 +312,9 @@ def build_normal_boot() -> None:
         # Dot-prefixed intermediates are not part of the public boot artifact set.
         for intermediate in staging.glob(".*"):
             intermediate.unlink()
-        write_boot_manifest(context, staging, "normal", kernel_plan=kernel_plan)
+        write_boot_manifest(
+            context, staging, "normal", kernel_plan=kernel_plan, txm_plan=txm_plan
+        )
         publish_directory(staging, context.work / "Ramdisk")
 
     print("[+] normal boot artifacts are ready in Ramdisk", flush=True)
@@ -236,9 +325,10 @@ def build_restore_boot() -> None:
     context = Context.load()
     ticket = ticket_from_environment()
     firmware = selected_passthrough(
-        context.components, "restore", context.boot_firmware_components, context.normal_trust_cache
+        context.components, "restore",
+        optional_firmware=context.optional_passthrough_firmware,
     )
-    patch_txm = has_txm(context.components, "restore", context.boot_firmware_components)
+    patch_txm = has_txm(context.components, "restore")
 
     with tempfile.TemporaryDirectory(prefix="rd-staging-", dir=context.state) as directory:
         staging = Path(directory)
